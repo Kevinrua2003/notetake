@@ -141,6 +141,7 @@ pub(crate) enum Icon {
     Restore,
     Split,
     Preview,
+    Minus,
 }
 
 /// Botón cuadrado con ícono dibujado (la fuente por defecto no tiene estos glifos).
@@ -353,6 +354,15 @@ pub(crate) fn paint_icon(
                 [
                     center + egui::vec2(0.0, -s * 0.18),
                     center + egui::vec2(0.0, s * 0.18),
+                ],
+                stroke,
+            );
+        }
+        Icon::Minus => {
+            painter.line_segment(
+                [
+                    center + egui::vec2(-s * 0.18, 0.0),
+                    center + egui::vec2(s * 0.18, 0.0),
                 ],
                 stroke,
             );

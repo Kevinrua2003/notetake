@@ -52,6 +52,7 @@ en el margen izquierdo; en el modal, «Guardar» es la acción primaria.
 | `Ctrl+W` | Cerrar el tab actual |
 | `Ctrl+Shift+P` | Alterna la vista previa de markdown |
 | `Ctrl+Shift+D` | Alterna la vista dividida (editor y preview) |
+| `Ctrl+rueda` | Acerca o aleja el texto del editor (70–200 %) |
 
 Click en una nota de la lista la abre en un tab. El lápiz de la fila renombra
 inline (`Enter` confirma, `Esc` cancela, perder foco confirma) y el renombre se
@@ -70,12 +71,16 @@ forma recursiva, incluidos ocultos y `note.md.tmp`. Se comprime el estado en dis
 los cambios sin guardar no viajan. Después abre la carpeta donde quedó el zip.
 «Abrir carpeta de la nota» abre `<cuaderno>/<nota>/` en el gestor de archivos.
 
-Dos íconos flotantes arriba a la derecha del editor cambian cómo se ve la nota.
-El de columnas abre la **vista dividida** (editor a la izquierda, markdown
+Un grupo de íconos flotantes arriba a la derecha del editor cambia cómo se ve la
+nota. El de columnas abre la **vista dividida** (editor a la izquierda, markdown
 renderizado a la derecha; el divisor se arrastra entre 35 % y 65 %). El del ojo
 abre la **vista previa** completa, con la columna de lectura de 700 px centrada y
 el sidebar y los tabs a la vista. Volver a tocar el modo activo devuelve al
 editor, igual que `Esc`. El modo y el ancho del divisor se recuerdan al reiniciar.
+
+Los botones `−` y `+` agrandan o achican el texto del editor entre 70 % y 200 %
+en pasos de 10 %, igual que `Ctrl+rueda` sobre el panel de escritura. El nivel de
+zoom también se recuerda al reiniciar.
 
 El preview renderiza CommonMark + GFM (títulos, listas, tablas, tachado, citas,
 código con resaltado y listas de tareas). Los checkboxes de tareas se pueden

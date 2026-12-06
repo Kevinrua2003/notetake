@@ -23,6 +23,11 @@ const STORAGE_KEY: &str = "notetake";
 const SPLIT_MIN: f32 = 0.35;
 const SPLIT_MAX: f32 = 0.65;
 
+/// Límites y paso del zoom del editor, en tanto por uno.
+const ZOOM_MIN: f32 = 0.7;
+const ZOOM_MAX: f32 = 2.0;
+const ZOOM_STEP: f32 = 0.1;
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Persisted {
     #[serde(default)]
@@ -39,10 +44,16 @@ struct Persisted {
     view_mode: ViewMode,
     #[serde(default = "half_split")]
     split_fraction: f32,
+    #[serde(default = "full_zoom")]
+    editor_zoom: f32,
 }
 
 fn half_split() -> f32 {
     0.5
+}
+
+fn full_zoom() -> f32 {
+    1.0
 }
 
 /// Tema de la app.
@@ -197,6 +208,9 @@ pub struct App {
     order: Order,
     mode: ViewMode,
     split_fraction: f32,
+    editor_zoom: f32,
+    /// Resto de rueda acumulado para el zoom por pasos.
+    zoom_wheel: f32,
     preview: preview::State,
     last_editor_scroll: preview::Metrics,
     last_preview_scroll: preview::Metrics,
@@ -258,6 +272,8 @@ impl App {
             order: Order::default(),
             mode: ViewMode::default(),
             split_fraction: 0.5,
+            editor_zoom: full_zoom(),
+            zoom_wheel: 0.0,
             preview: preview::State::default(),
             last_editor_scroll: preview::Metrics::default(),
             last_preview_scroll: preview::Metrics::default(),
@@ -278,6 +294,7 @@ impl App {
         self.order = persisted.order;
         self.mode = persisted.view_mode;
         self.split_fraction = persisted.split_fraction.clamp(SPLIT_MIN, SPLIT_MAX);
+        self.set_editor_zoom(persisted.editor_zoom);
         self.notebook = persisted
             .notebook
             .filter(|name| self.workspace.notebooks().contains(name))
@@ -1556,6 +1573,16 @@ impl App {
         id: NoteId,
         scroll_offset: Option<f32>,
     ) -> Option<preview::Metrics> {
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            self.zoom_from_wheel(ui);
+        }
+        let zoom = self.editor_zoom;
+        let editor_text = egui::TextStyle::Name("editor".into());
+        let editor_font = egui::FontId::new(
+            style::EDITOR_FONT_SIZE * zoom,
+            egui::FontFamily::Proportional,
+        );
+
         // Aire para los botones flotantes sobre el extremo superior derecho.
         ui.add_space(28.0);
         let editor_id = egui::Id::unique("cuerpo-editor");
@@ -1578,11 +1605,15 @@ impl App {
         }
         // El TextEdit crece con el contenido; el ScrollArea se encarga del resto.
         let output = scroll.show(ui, |ui| {
+            ui.style_mut()
+                .text_styles
+                .insert(editor_text.clone(), editor_font.clone());
             // Mínimo: alto del viewport, para que un click en cualquier
             // parte del área vacía caiga dentro del editor.
-            // shortcut: fila estimada en 22 px (15 px + 4 de aire);
-            // si cambia la escala del editor, recalcular.
-            let rows = (((ui.available_height() - 40.0) / 22.0).floor() as usize).max(1);
+            let row_height =
+                ui.text_style_height(&editor_text) + ui.spacing().extra_text_line_spacing;
+            let rows =
+                (((ui.available_height() - 40.0) / row_height.max(1.0)).floor() as usize).max(1);
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 self.workspace.edit(id, |note| {
                     let body = ui.add(
@@ -1590,7 +1621,7 @@ impl App {
                             .id(editor_id)
                             .desired_rows(rows)
                             .hint_text("Escribí acá…")
-                            .font(egui::TextStyle::Name("editor".into()))
+                            .font(editor_text.clone())
                             .frame(egui::Frame::NONE)
                             .margin(egui::Margin::same(0))
                             .text_color(ui.visuals().text_color())
@@ -1763,7 +1794,7 @@ impl App {
         }
     }
 
-    /// Dos íconos flotantes arriba a la derecha del panel del editor.
+    /// Botones flotantes arriba a la derecha del panel del editor.
     fn mode_buttons(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let size = 28.0;
         let gap = 4.0;
@@ -1771,6 +1802,31 @@ impl App {
         let y = rect.top() + 6.0;
         let preview_x = rect.right() - margin - size;
         let split_x = preview_x - gap - size;
+        let percent = (self.editor_zoom * 100.0).round() as i32;
+        let mut zoom_delta = 0.0;
+
+        // En preview no hay panel de escritura que agrandar.
+        if self.mode != ViewMode::Preview {
+            let plus_x = split_x - gap - size;
+            let minus_x = plus_x - gap - size;
+            let plus_rect =
+                egui::Rect::from_min_size(egui::pos2(plus_x, y), egui::vec2(size, size));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(plus_rect), |ui| {
+                let tooltip = format!("Acercar el texto (Ctrl+rueda) · {percent} %");
+                if mode_button(ui, Icon::Plus, size, &tooltip, false).clicked() {
+                    zoom_delta += ZOOM_STEP;
+                }
+            });
+
+            let minus_rect =
+                egui::Rect::from_min_size(egui::pos2(minus_x, y), egui::vec2(size, size));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(minus_rect), |ui| {
+                let tooltip = format!("Alejar el texto (Ctrl+rueda) · {percent} %");
+                if mode_button(ui, Icon::Minus, size, &tooltip, false).clicked() {
+                    zoom_delta -= ZOOM_STEP;
+                }
+            });
+        }
 
         let mut clicked = None;
         let split_rect = egui::Rect::from_min_size(egui::pos2(split_x, y), egui::vec2(size, size));
@@ -1811,6 +1867,48 @@ impl App {
                 mode
             };
         }
+        if zoom_delta != 0.0 {
+            self.set_editor_zoom(self.editor_zoom + zoom_delta);
+        }
+    }
+
+    /// Ctrl+rueda sobre el panel de escritura. Se leen los eventos crudos para
+    /// avanzar de a un paso, sin depender del suavizado de egui.
+    fn zoom_from_wheel(&mut self, ui: &egui::Ui) {
+        let lines: f32 = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } if modifiers.command || modifiers.ctrl => Some(match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Point => delta.y / 40.0,
+                        egui::MouseWheelUnit::Page => delta.y * 10.0,
+                    }),
+                    _ => None,
+                })
+                .sum()
+        });
+        if lines == 0.0 {
+            return;
+        }
+        self.zoom_wheel += lines;
+        let steps = self.zoom_wheel.trunc();
+        if steps != 0.0 {
+            self.zoom_wheel -= steps;
+            self.set_editor_zoom(self.editor_zoom + steps * ZOOM_STEP);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn set_editor_zoom(&mut self, zoom: f32) {
+        let rounded = (zoom / ZOOM_STEP).round() * ZOOM_STEP;
+        self.editor_zoom = rounded.clamp(ZOOM_MIN, ZOOM_MAX);
     }
 
     fn delete_modal(&mut self, ctx: &egui::Context) {
@@ -2284,6 +2382,7 @@ impl eframe::App for App {
             order: self.order,
             view_mode: self.mode,
             split_fraction: self.split_fraction,
+            editor_zoom: self.editor_zoom,
         };
         eframe::set_value(storage, STORAGE_KEY, &persisted);
     }

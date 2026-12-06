@@ -21,6 +21,9 @@ pub const SIDEBAR_WIDTH: f32 = 280.0;
 /// Columna de lectura del editor y del preview completo.
 pub const READING_WIDTH: f32 = 700.0;
 
+/// Tamaño base del texto del editor; el zoom lo escala.
+pub const EDITOR_FONT_SIZE: f32 = 15.0;
+
 /// Duración del destello al guardar.
 pub const SAVE_FLASH_MS: u64 = 180;
 
@@ -193,7 +196,7 @@ fn style(mut visuals: Visuals) -> Style {
         ),
         (
             TextStyle::Name("editor".into()),
-            FontId::new(15.0, FontFamily::Proportional),
+            FontId::new(EDITOR_FONT_SIZE, FontFamily::Proportional),
         ),
     ]);
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
