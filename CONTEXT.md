@@ -28,5 +28,10 @@ nuevos se agregan acá antes de nombrar un módulo.
 - **Sesión**: tabs abiertas, activa y cuaderno elegido, persistidos en `app.ron`.
   Las tabs usan `cuaderno/título`.
 - **`NoteId`**: identidad de una nota durante el proceso. No se persiste.
+- **Vista previa**: el cuerpo renderizado como markdown. Se arma desde el buffer
+  en memoria, no desde el disco.
+- **Vista dividida**: editor a la izquierda y vista previa a la derecha, con un
+  divisor arrastrable.
+- **Modo**: editor, dividido o vista previa. Es global y se persiste en `app.ron`.
 
 Las decisiones de arquitectura están en [`docs/adr/`](docs/adr/).

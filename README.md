@@ -48,8 +48,10 @@ en el margen izquierdo; en el modal, «Guardar» es la acción primaria.
 | `Ctrl+S` | Guardar el cuerpo de la nota abierta |
 | `Ctrl+F` | Foco al buscador del cuaderno elegido |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copiar, cortar y pegar texto |
-| `Esc` | Cancela el renombre inline; si no hay, limpia la búsqueda |
+| `Esc` | Cancela el renombre inline; si no hay, limpia la búsqueda; si no, vuelve al editor |
 | `Ctrl+W` | Cerrar el tab actual |
+| `Ctrl+Shift+P` | Alterna la vista previa de markdown |
+| `Ctrl+Shift+D` | Alterna la vista dividida (editor y preview) |
 
 Click en una nota de la lista la abre en un tab. El lápiz de la fila renombra
 inline (`Enter` confirma, `Esc` cancela, perder foco confirma) y el renombre se
@@ -67,6 +69,20 @@ una carpeta nombrada como el título de la nota y todo su contenido adentro, de
 forma recursiva, incluidos ocultos y `note.md.tmp`. Se comprime el estado en disco:
 los cambios sin guardar no viajan. Después abre la carpeta donde quedó el zip.
 «Abrir carpeta de la nota» abre `<cuaderno>/<nota>/` en el gestor de archivos.
+
+Dos íconos flotantes arriba a la derecha del editor cambian cómo se ve la nota.
+El de columnas abre la **vista dividida** (editor a la izquierda, markdown
+renderizado a la derecha; el divisor se arrastra entre 35 % y 65 %). El del ojo
+abre la **vista previa** completa, con la columna de lectura de 700 px centrada y
+el sidebar y los tabs a la vista. Volver a tocar el modo activo devuelve al
+editor, igual que `Esc`. El modo y el ancho del divisor se recuerdan al reiniciar.
+
+El preview renderiza CommonMark + GFM (títulos, listas, tablas, tachado, citas,
+código con resaltado y listas de tareas). Los checkboxes de tareas se pueden
+tildar desde el preview: reescriben `note.md` y marcan la nota como sucia. Respeta
+los saltos de línea simples, resuelve imágenes relativas a la carpeta de la nota y
+abre los links en el navegador. Muestra el buffer en vivo, incluidos los cambios
+sin guardar.
 
 Si hay cambios sin guardar, al cerrar el tab (o la ventana) aparece un modal
 Guardar / Descartar / Cancelar.
@@ -107,9 +123,9 @@ NOTETAKE_DIR=~/Nextcloud/notas cargo run --release
 
 ## Qué no hace
 
-Recordatorios, notificaciones, adjuntos, tags, cuadernos anidados, markdown
-renderizado, sincronización propia, cifrado. El layout de carpeta-por-nota deja
-lugar para adjuntos más adelante.
+Recordatorios, notificaciones, adjuntos gestionados por la app, tags, cuadernos
+anidados, edición WYSIWYG, sincronización propia, cifrado. El layout de
+carpeta-por-nota deja lugar para adjuntos más adelante.
 
 ## Desarrollo
 
@@ -133,7 +149,10 @@ NOTETAKE_DIR=/tmp/notetake-dev cargo run   # sandbox
   punto de «sin guardar» y recorte del snippet de la fila.
 - `src/app.rs` — UI egui y estado de vista: barra de título propia, ajustes
   (tema, orden y carpetas), vistas de cuadernos y notas, búsqueda, menús
-  contextuales y modales (incluidas las confirmaciones de borrado).
+  contextuales, modos editor/dividido/preview y modales (incluidas las
+  confirmaciones de borrado).
+- `src/preview.rs` — markdown: saltos simples, imágenes locales, render con
+  `egui_commonmark`, checkboxes de tareas y sincronización de scroll.
 - `src/share.rs` — compartir: zip recursivo de la carpeta de la nota y diálogo de
   guardado con rfd (portal XDG).
 - `src/update.rs` — chequeo e instalación desde GitHub Releases (solo Linux).
@@ -243,6 +262,16 @@ License, ver `assets/Inter-OFL.txt`.
   igual lo aplica en esa sesión).
 - «Compartir como .zip…» depende de `xdg-desktop-portal` para el diálogo; sin
   portal el diálogo no aparece y no hay aviso (rfd no distingue cancelar de fallo).
+- El respeto de saltos simples en el preview se hace preprocesando una copia del
+  markdown. Los bloques de código cercados e indentados quedan intactos, pero
+  casos raros (HTML en bloque, definiciones de referencia) podrían cambiar.
+- Las imágenes del preview solo se cargan desde la carpeta de la nota; las URLs
+  remotas no. Los links `#ancla` internos tampoco navegan.
+- El preview renderiza el documento completo por frame, sin virtualización: en
+  notas muy grandes puede sentirse lento.
+- Los checkboxes de tareas del preview no tienen nombre accesible para lectores
+  de pantalla.
+- `egui_commonmark` queda en 0.26 porque la 0.27 exige egui 0.38.
 - Las actualizaciones confían en HTTPS: no se verifica checksum del `.deb`.
 - Actualizar un `.deb` depende de `pkexec` y `apt-get`; un `cargo install` en
   `~/.local`, de `dpkg-deb`.

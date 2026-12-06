@@ -18,6 +18,9 @@ pub const TITLE_HEIGHT: f32 = 38.0;
 /// Ancho fijo del panel de notas.
 pub const SIDEBAR_WIDTH: f32 = 280.0;
 
+/// Columna de lectura del editor y del preview completo.
+pub const READING_WIDTH: f32 = 700.0;
+
 /// Duración del destello al guardar.
 pub const SAVE_FLASH_MS: u64 = 180;
 
@@ -168,6 +171,8 @@ fn style(mut visuals: Visuals) -> Style {
         visuals,
         ..Default::default()
     };
+    // El destino de un link se ve al hacer hover.
+    style.url_in_tooltip = true;
     style.text_styles = BTreeMap::from([
         (
             TextStyle::Heading,

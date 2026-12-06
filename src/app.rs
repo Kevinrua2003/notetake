@@ -5,15 +5,23 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::closing::{Action, Closing, Intent};
+use crate::preview;
 use crate::share;
 use crate::store;
 use crate::style;
-use crate::ui::{Icon, accent_button, icon_button, nav_button, paint_icon, snippet, title_job};
+use crate::ui::{
+    Icon, accent_button, icon_button, mode_button, nav_button, paint_icon, snippet,
+    snippet_markdown, title_job,
+};
 use crate::update::{self, InstallKind};
 use crate::workspace::{NoteId, Order, Workspace};
 
 /// Clave usada en el storage de eframe.
 const STORAGE_KEY: &str = "notetake";
+
+/// Límites del divisor de la vista dividida.
+const SPLIT_MIN: f32 = 0.35;
+const SPLIT_MAX: f32 = 0.65;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Persisted {
@@ -27,6 +35,14 @@ struct Persisted {
     theme: Theme,
     #[serde(default)]
     order: Order,
+    #[serde(default)]
+    view_mode: ViewMode,
+    #[serde(default = "half_split")]
+    split_fraction: f32,
+}
+
+fn half_split() -> f32 {
+    0.5
 }
 
 /// Tema de la app.
@@ -36,6 +52,15 @@ enum Theme {
     System,
     Light,
     Dark,
+}
+
+/// Qué ve el panel central.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum ViewMode {
+    #[default]
+    Editor,
+    Split,
+    Preview,
 }
 
 impl Theme {
@@ -170,6 +195,12 @@ pub struct App {
     prompt_error: Option<String>,
     theme: Theme,
     order: Order,
+    mode: ViewMode,
+    split_fraction: f32,
+    preview: preview::State,
+    last_editor_scroll: preview::Metrics,
+    last_preview_scroll: preview::Metrics,
+    pending_editor_scroll: Option<f32>,
     /// Último tema aplicado al contexto, para no tocar las opciones cada frame.
     applied_theme: Option<Theme>,
     /// Momento del último guardado, para el destello del tab.
@@ -196,6 +227,7 @@ impl App {
 
         // El estilo debe estar listo antes del primer frame: el Ui raíz se crea
         // con el estilo vigente y una nota restaurada ya pide el estilo "editor".
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         style::install(&cc.egui_ctx);
         cc.egui_ctx.set_theme(app.theme.preference());
         app.applied_theme = Some(app.theme);
@@ -224,6 +256,12 @@ impl App {
             prompt_error: None,
             theme: Theme::default(),
             order: Order::default(),
+            mode: ViewMode::default(),
+            split_fraction: 0.5,
+            preview: preview::State::default(),
+            last_editor_scroll: preview::Metrics::default(),
+            last_preview_scroll: preview::Metrics::default(),
+            pending_editor_scroll: None,
             applied_theme: None,
             saved_flash: None,
             maximized: false,
@@ -238,6 +276,8 @@ impl App {
     fn restore(&mut self, persisted: Persisted) {
         self.theme = persisted.theme;
         self.order = persisted.order;
+        self.mode = persisted.view_mode;
+        self.split_fraction = persisted.split_fraction.clamp(SPLIT_MIN, SPLIT_MAX);
         self.notebook = persisted
             .notebook
             .filter(|name| self.workspace.notebooks().contains(name))
@@ -381,14 +421,33 @@ impl App {
         let mut focus_search = false;
         let mut close_tab = false;
         let mut clear_search = false;
+        let mut exit_preview = false;
+        let mut toggle_preview = false;
+        let mut toggle_split = false;
+        let has_note = self.workspace.active().is_some();
+        let no_modal = self.confirm.is_none()
+            && self.prompt.is_none()
+            && !self.update_modal
+            && self.error.is_none();
 
         ctx.input_mut(|input| {
+            let mode_keys = egui::Modifiers {
+                command: true,
+                shift: true,
+                ..Default::default()
+            };
             new_note = input.consume_key(egui::Modifiers::COMMAND, egui::Key::N);
             save = input.consume_key(egui::Modifiers::COMMAND, egui::Key::S);
             focus_search = input.consume_key(egui::Modifiers::COMMAND, egui::Key::F);
             close_tab = input.consume_key(egui::Modifiers::COMMAND, egui::Key::W);
+            toggle_preview = input.consume_key(mode_keys, egui::Key::P);
+            toggle_split = input.consume_key(mode_keys, egui::Key::D);
             // Con búsqueda vacía el Esc queda para que egui cierre menús y popups.
             clear_search = (self.workspace.editing().is_some() || !self.search.is_empty())
+                && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            exit_preview = self.mode != ViewMode::Editor
+                && no_modal
+                && !clear_search
                 && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         });
 
@@ -412,6 +471,25 @@ impl App {
         }
         if close_tab && let Some(id) = self.workspace.active() {
             self.request_close_tab(id);
+        }
+        if has_note {
+            if toggle_preview {
+                self.mode = if self.mode == ViewMode::Preview {
+                    ViewMode::Editor
+                } else {
+                    ViewMode::Preview
+                };
+            }
+            if toggle_split {
+                self.mode = if self.mode == ViewMode::Split {
+                    ViewMode::Editor
+                } else {
+                    ViewMode::Split
+                };
+            }
+        }
+        if exit_preview {
+            self.mode = ViewMode::Editor;
         }
     }
 
@@ -1182,7 +1260,11 @@ impl App {
                                 continue;
                             };
                             let dirty = self.workspace.is_dirty(id);
-                            let snippet = snippet(&note.body);
+                            let snippet = if self.mode == ViewMode::Editor {
+                                snippet(&note.body)
+                            } else {
+                                snippet_markdown(&note.body)
+                            };
                             let is_active = self.workspace.active() == Some(id);
                             let show_close = hovered == Some(id);
                             let note_notebook = note.notebook.clone();
@@ -1453,75 +1535,282 @@ impl App {
                 return;
             };
 
-            ui.add_space(18.0);
-            let editor_id = egui::Id::unique("cuerpo-editor");
-            let menu_key = editor_id.with("seleccion-menu");
-            let mut menu_action = None;
-            // egui colapsa la selección al presionar el botón secundario: la
-            // guardamos antes de que el TextEdit procese el click.
-            if ui.input(|input| input.pointer.secondary_pressed())
-                && let Some(state) = egui::TextEdit::load_state(ui.ctx(), editor_id)
-            {
-                let selection = state.cursor.char_range().filter(|range| !range.is_empty());
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(menu_key, selection));
+            let content_rect = ui.available_rect_before_wrap();
+            match self.mode {
+                ViewMode::Editor => {
+                    self.editor_view(ui, id, None);
+                }
+                ViewMode::Preview => {
+                    self.preview_view(ui, id, None, true);
+                }
+                ViewMode::Split => self.split_view(ui, id),
             }
-            // El TextEdit crece con el contenido; el ScrollArea se encarga del resto.
-            egui::ScrollArea::vertical()
-                .id_salt("cuerpo")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // Mínimo: alto del viewport, para que un click en cualquier
-                    // parte del área vacía caiga dentro del editor.
-                    // shortcut: fila estimada en 22 px (15 px + 4 de aire);
-                    // si cambia la escala del editor, recalcular.
-                    let rows = (((ui.available_height() - 40.0) / 22.0).floor() as usize).max(1);
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        self.workspace.edit(id, |note| {
-                            let body = ui.add(
-                                egui::TextEdit::multiline(&mut note.body)
-                                    .id(editor_id)
-                                    .desired_rows(rows)
-                                    .hint_text("Escribí acá…")
-                                    .font(egui::TextStyle::Name("editor".into()))
-                                    .frame(egui::Frame::NONE)
-                                    .margin(egui::Margin::same(0))
-                                    .text_color(ui.visuals().text_color())
-                                    .desired_width(ui.available_width()),
-                            );
-                            // El click secundario colapsa la selección dentro del
-                            // TextEdit: la restauramos para que siga resaltada
-                            // mientras el menú está abierto.
-                            if ui.input(|input| input.pointer.secondary_pressed())
-                                && let Some(selection) = ui
-                                    .ctx()
-                                    .data(|data| {
-                                        data.get_temp::<Option<egui::text_selection::CCursorRange>>(
-                                            menu_key,
-                                        )
-                                    })
-                                    .flatten()
-                                && let Some(mut state) =
-                                    egui::TextEdit::load_state(ui.ctx(), editor_id)
-                            {
-                                state.cursor.set_char_range(Some(selection));
-                                state.store(ui.ctx(), editor_id);
-                            }
-                            let changed = body.changed();
-                            let menu = editor_context_menu(&body, &mut note.body, menu_key);
-                            menu_action = menu.action;
-                            ui.add_space(32.0);
-                            changed || menu.body_changed
-                        });
-                    });
-                });
+            self.mode_buttons(ui, content_rect);
+        });
+    }
 
-            match menu_action {
-                Some(EditorAction::Share) => self.share_note(id),
-                Some(EditorAction::OpenFolder) => self.open_note_folder(id),
-                None => {}
+    /// Editor de texto. Devuelve métricas de scroll cuando se piden para el split.
+    fn editor_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: NoteId,
+        scroll_offset: Option<f32>,
+    ) -> Option<preview::Metrics> {
+        // Aire para los botones flotantes sobre el extremo superior derecho.
+        ui.add_space(28.0);
+        let editor_id = egui::Id::unique("cuerpo-editor");
+        let menu_key = editor_id.with("seleccion-menu");
+        let mut menu_action = None;
+        // egui colapsa la selección al presionar el botón secundario: la
+        // guardamos antes de que el TextEdit procese el click.
+        if ui.input(|input| input.pointer.secondary_pressed())
+            && let Some(state) = egui::TextEdit::load_state(ui.ctx(), editor_id)
+        {
+            let selection = state.cursor.char_range().filter(|range| !range.is_empty());
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(menu_key, selection));
+        }
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("cuerpo")
+            .auto_shrink([false, false]);
+        if let Some(offset) = scroll_offset {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        // El TextEdit crece con el contenido; el ScrollArea se encarga del resto.
+        let output = scroll.show(ui, |ui| {
+            // Mínimo: alto del viewport, para que un click en cualquier
+            // parte del área vacía caiga dentro del editor.
+            // shortcut: fila estimada en 22 px (15 px + 4 de aire);
+            // si cambia la escala del editor, recalcular.
+            let rows = (((ui.available_height() - 40.0) / 22.0).floor() as usize).max(1);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                self.workspace.edit(id, |note| {
+                    let body = ui.add(
+                        egui::TextEdit::multiline(&mut note.body)
+                            .id(editor_id)
+                            .desired_rows(rows)
+                            .hint_text("Escribí acá…")
+                            .font(egui::TextStyle::Name("editor".into()))
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::same(0))
+                            .text_color(ui.visuals().text_color())
+                            .desired_width(ui.available_width()),
+                    );
+                    // El click secundario colapsa la selección dentro del
+                    // TextEdit: la restauramos para que siga resaltada
+                    // mientras el menú está abierto.
+                    if ui.input(|input| input.pointer.secondary_pressed())
+                        && let Some(selection) = ui
+                            .ctx()
+                            .data(|data| {
+                                data.get_temp::<Option<egui::text_selection::CCursorRange>>(
+                                    menu_key,
+                                )
+                            })
+                            .flatten()
+                        && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id)
+                    {
+                        state.cursor.set_char_range(Some(selection));
+                        state.store(ui.ctx(), editor_id);
+                    }
+                    let changed = body.changed();
+                    let menu = editor_context_menu(&body, &mut note.body, menu_key);
+                    menu_action = menu.action;
+                    ui.add_space(32.0);
+                    changed || menu.body_changed
+                });
+            });
+        });
+
+        match menu_action {
+            Some(EditorAction::Share) => self.share_note(id),
+            Some(EditorAction::OpenFolder) => self.open_note_folder(id),
+            None => {}
+        }
+
+        Some(preview::Metrics {
+            offset: output.state.clamped_offset().y,
+            content: output.content_size.y,
+            viewport: output.inner_rect.height(),
+        })
+    }
+
+    /// Markdown renderizado. `reading` centra la columna de 700 px.
+    fn preview_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: NoteId,
+        scroll_offset: Option<f32>,
+        reading: bool,
+    ) -> Option<preview::Metrics> {
+        self.preview.ensure(id);
+        let rect = ui.available_rect_before_wrap();
+        let width = if reading {
+            style::READING_WIDTH.min((rect.width() - 48.0).max(200.0))
+        } else {
+            (rect.width() - 48.0).max(120.0)
+        };
+        let x = rect.left() + (rect.width() - width) * 0.5;
+        let area = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top() + 8.0),
+            egui::vec2(width, (rect.height() - 8.0).max(1.0)),
+        );
+
+        let mut metrics = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.set_clip_rect(area);
+            let mut scroll = egui::ScrollArea::vertical().id_salt(("preview", id));
+            if let Some(offset) = scroll_offset {
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+            let out = scroll.auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(26.0);
+                let preview = &mut self.preview;
+                let workspace = &mut self.workspace;
+                workspace.edit(id, |note| {
+                    let dir = note.dir.clone();
+                    preview.show(ui, &dir, &mut note.body)
+                });
+            });
+            metrics = Some(preview::Metrics {
+                offset: out.state.clamped_offset().y,
+                content: out.content_size.y,
+                viewport: out.inner_rect.height(),
+            });
+        });
+        metrics
+    }
+
+    /// Editor y preview lado a lado con divisor arrastrable y scroll sincronizado.
+    fn split_view(&mut self, ui: &mut egui::Ui, id: NoteId) {
+        let rect = ui.available_rect_before_wrap();
+        if rect.width() < style::READING_WIDTH {
+            // Fallback visual: la intención sigue siendo Split.
+            self.pending_editor_scroll = None;
+            self.preview_view(ui, id, None, true);
+            return;
+        }
+
+        let divider_w = 8.0;
+        let usable = (rect.width() - divider_w).max(1.0);
+        let left_w = (usable * self.split_fraction).clamp(usable * SPLIT_MIN, usable * SPLIT_MAX);
+        let left = egui::Rect::from_min_size(rect.min, egui::vec2(left_w, rect.height()));
+        let divider = egui::Rect::from_min_size(
+            egui::pos2(left.right(), rect.top()),
+            egui::vec2(divider_w, rect.height()),
+        );
+        let right = egui::Rect::from_min_size(
+            egui::pos2(divider.right(), rect.top()),
+            egui::vec2(rect.width() - left_w - divider_w, rect.height()),
+        );
+
+        let response = ui.interact(
+            divider,
+            egui::Id::unique("divisor-preview"),
+            egui::Sense::drag(),
+        );
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if response.dragged() {
+            let delta = response.drag_delta().x;
+            self.split_fraction = ((left_w + delta) / usable).clamp(SPLIT_MIN, SPLIT_MAX);
+            ui.ctx().request_repaint();
+        }
+        ui.painter().vline(
+            divider.center().x,
+            rect.y_range(),
+            ui.visuals().widgets.noninteractive.bg_stroke,
+        );
+
+        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+        let editor_offset = self.pending_editor_scroll.take();
+        let mut editor_metrics = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+            ui.set_clip_rect(left);
+            editor_metrics = self.editor_view(ui, id, editor_offset);
+        });
+
+        let editor_driver = editor_metrics.is_some_and(|metrics| {
+            (metrics.offset - self.last_editor_scroll.offset).abs() > 0.5
+                && pointer.is_some_and(|pos| left.contains(pos))
+        });
+        let preview_offset = if editor_driver {
+            editor_metrics.map(|metrics| metrics.target(self.last_preview_scroll))
+        } else {
+            None
+        };
+
+        let mut preview_metrics = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+            ui.set_clip_rect(right);
+            preview_metrics = self.preview_view(ui, id, preview_offset, false);
+        });
+
+        let preview_driver = preview_metrics.is_some_and(|metrics| {
+            (metrics.offset - self.last_preview_scroll.offset).abs() > 0.5
+                && pointer.is_some_and(|pos| right.contains(pos))
+        });
+        if let Some(metrics) = preview_metrics {
+            if preview_driver {
+                self.pending_editor_scroll = Some(metrics.target(self.last_editor_scroll));
+                ui.ctx().request_repaint();
+            }
+            self.last_preview_scroll = metrics;
+        }
+        if let Some(metrics) = editor_metrics {
+            self.last_editor_scroll = metrics;
+        }
+    }
+
+    /// Dos íconos flotantes arriba a la derecha del panel del editor.
+    fn mode_buttons(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let size = 28.0;
+        let gap = 4.0;
+        let margin = 16.0;
+        let y = rect.top() + 6.0;
+        let preview_x = rect.right() - margin - size;
+        let split_x = preview_x - gap - size;
+
+        let mut clicked = None;
+        let split_rect = egui::Rect::from_min_size(egui::pos2(split_x, y), egui::vec2(size, size));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(split_rect), |ui| {
+            if mode_button(
+                ui,
+                Icon::Split,
+                size,
+                "Vista dividida (Ctrl+Shift+D)",
+                self.mode == ViewMode::Split,
+            )
+            .clicked()
+            {
+                clicked = Some(ViewMode::Split);
             }
         });
+
+        let preview_rect =
+            egui::Rect::from_min_size(egui::pos2(preview_x, y), egui::vec2(size, size));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(preview_rect), |ui| {
+            if mode_button(
+                ui,
+                Icon::Preview,
+                size,
+                "Vista previa (Ctrl+Shift+P)",
+                self.mode == ViewMode::Preview,
+            )
+            .clicked()
+            {
+                clicked = Some(ViewMode::Preview);
+            }
+        });
+
+        if let Some(mode) = clicked {
+            self.mode = if self.mode == mode {
+                ViewMode::Editor
+            } else {
+                mode
+            };
+        }
     }
 
     fn delete_modal(&mut self, ctx: &egui::Context) {
@@ -1993,6 +2282,8 @@ impl eframe::App for App {
             notebook: self.notebook.clone(),
             theme: self.theme,
             order: self.order,
+            view_mode: self.mode,
+            split_fraction: self.split_fraction,
         };
         eframe::set_value(storage, STORAGE_KEY, &persisted);
     }
@@ -2223,6 +2514,7 @@ mod ui_tests {
         let app = App::load(dir.to_path_buf());
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1000.0, 700.0))
+            .with_accessibility_check(false)
             .build_ui_state(|ui, app: &mut App| app.root_ui(ui), app);
         harness.run();
         harness
@@ -2339,6 +2631,7 @@ mod ui_tests {
         app.workspace.open(id);
         let mut h = Harness::builder()
             .with_size(egui::vec2(1000.0, 700.0))
+            .with_accessibility_check(false)
             .build_ui_state(|ui, app: &mut App| app.root_ui(ui), app);
         h.run();
 

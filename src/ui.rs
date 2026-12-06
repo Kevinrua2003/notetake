@@ -52,6 +52,62 @@ pub(crate) fn title_job(
     job
 }
 
+/// Igual que `snippet`, pero limpia las marcas básicas de markdown.
+pub(crate) fn snippet_markdown(body: &str) -> String {
+    let lines: Vec<String> = body
+        .lines()
+        .take(4)
+        .map(clean_markdown_line)
+        .filter(|line| !line.is_empty())
+        .collect();
+    snippet(&lines.join("\n"))
+}
+
+/// Quita encabezados, citas, viñetas y marcas inline de una línea.
+fn clean_markdown_line(line: &str) -> String {
+    let mut text = line.trim_start();
+    while let Some(rest) = text.strip_prefix('#') {
+        text = rest.trim_start();
+    }
+    while let Some(rest) = text.strip_prefix('>') {
+        text = rest.trim_start();
+    }
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = text.strip_prefix(marker) {
+            text = rest;
+            break;
+        }
+    }
+    if let Some((number, rest)) = text.split_once(". ")
+        && !number.is_empty()
+        && number.chars().all(|ch| ch.is_ascii_digit())
+    {
+        text = rest;
+    }
+
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let image = bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[');
+        if (image || bytes[i] == b'[')
+            && let Some(close) = text[i..].find("](")
+            && let Some(end) = text[i + close..].find(')')
+        {
+            let start = i + if image { 2 } else { 1 };
+            out.push_str(&text[start..i + close]);
+            i += close + end + 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("índice en char boundary");
+        if !matches!(ch, '*' | '_' | '`' | '~') {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out.trim().to_owned()
+}
+
 /// Primeras dos líneas del cuerpo, con espacios colapsados, recortadas para la fila.
 pub(crate) fn snippet(body: &str) -> String {
     let text = body
@@ -83,6 +139,8 @@ pub(crate) enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Split,
+    Preview,
 }
 
 /// Botón cuadrado con ícono dibujado (la fuente por defecto no tiene estos glifos).
@@ -109,6 +167,36 @@ pub(crate) fn icon_button(
             ui.visuals().widgets.hovered.weak_bg_fill
         };
         ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    paint_icon(ui.painter(), icon, rect, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
+    response.on_hover_text(tooltip)
+}
+
+/// Botón de modo: el activo se pinta con el acento teal.
+pub(crate) fn mode_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: f32,
+    tooltip: &str,
+    active: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let hovered = response.hovered();
+    let color = if active {
+        style::accent(ui.visuals())
+    } else if hovered {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    if active || hovered {
+        let fill = if active {
+            style::active_fill(ui.visuals())
+        } else {
+            ui.visuals().widgets.hovered.weak_bg_fill
+        };
+        ui.painter().rect_filled(rect, 6.0, fill);
     }
     paint_icon(ui.painter(), icon, rect, color);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
@@ -277,6 +365,38 @@ pub(crate) fn paint_icon(
                     color,
                 );
             }
+        }
+        Icon::Split => {
+            let rect = egui::Rect::from_center_size(center, egui::vec2(s * 0.42, s * 0.34));
+            painter.rect_stroke(rect, 1, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, rect.top()),
+                    egui::pos2(center.x, rect.bottom()),
+                ],
+                stroke,
+            );
+        }
+        Icon::Preview => {
+            let half_w = s * 0.24;
+            let half_h = s * 0.15;
+            let mut points = Vec::with_capacity(26);
+            for i in 0..=12 {
+                let t = i as f32 / 12.0;
+                points.push(egui::pos2(
+                    center.x - half_w + 2.0 * half_w * t,
+                    center.y - half_h * (std::f32::consts::PI * t).sin(),
+                ));
+            }
+            for i in 0..=12 {
+                let t = i as f32 / 12.0;
+                points.push(egui::pos2(
+                    center.x + half_w - 2.0 * half_w * t,
+                    center.y + half_h * (std::f32::consts::PI * t).sin(),
+                ));
+            }
+            painter.add(egui::Shape::closed_line(points, stroke));
+            painter.circle_stroke(center, s * 0.075, stroke);
         }
     }
 }
