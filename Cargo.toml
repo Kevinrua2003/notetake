@@ -1,6 +1,6 @@
 [package]
 name = "notetake"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Kevin Rua"]
@@ -23,6 +23,9 @@ serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ureq = "3.5.0"
 serde_json = "1.0.154"
+rfd = "0.18"
+# Sin las features por defecto: solo deflate, nada de aes/bzip2/zstd/xz.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -38,6 +41,7 @@ license-file = "LICENSE"
 # $auto solo detecta enlaces reales; glutin/winit cargan GL/EGL/wayland por
 # dlopen, así que van explícitos.
 depends = "$auto, libgl1, libxkbcommon0, libwayland-client0"
+# rfd usa xdg-desktop-portal (D-Bus); no enlaza GTK.
 assets = [
     # target/release es la ruta que cargo-deb espera y reemplaza por la real.
     ["target/release/notetake", "usr/bin/", "755"],

@@ -1,5 +1,6 @@
 mod app;
 mod closing;
+mod share;
 mod store;
 mod style;
 mod ui;

@@ -57,8 +57,16 @@ aplica en disco al instante. El `×` de la fila aparece al pasar el mouse y pide
 confirmación antes de mandar la nota a `_trash/`.
 
 Click derecho abre un menú contextual: en el editor, Cortar / Copiar / Pegar /
-Seleccionar todo; en una fila de la lista, Abrir / Renombrar / Mover a cuaderno /
-Mover a papelera.
+Seleccionar todo, más Compartir como .zip… y Abrir carpeta de la nota; en una fila
+de la lista, Abrir / Renombrar / Mover a cuaderno / Compartir como .zip… / Abrir
+carpeta de la nota / Mover a papelera. Las mismas acciones están en el menú de 3
+puntos de la fila.
+
+«Compartir como .zip…» pide dónde guardar (arranca en el home) y arma un zip con
+una carpeta nombrada como el título de la nota y todo su contenido adentro, de
+forma recursiva, incluidos ocultos y `note.md.tmp`. Se comprime el estado en disco:
+los cambios sin guardar no viajan. Después abre la carpeta donde quedó el zip.
+«Abrir carpeta de la nota» abre `<cuaderno>/<nota>/` en el gestor de archivos.
 
 Si hay cambios sin guardar, al cerrar el tab (o la ventana) aparece un modal
 Guardar / Descartar / Cancelar.
@@ -106,7 +114,7 @@ lugar para adjuntos más adelante.
 ## Desarrollo
 
 ```bash
-cargo test            # 82: 17 storage + 20 workspace + 6 cierre + 4 widgets + 30 UI + 4 actualizaciones + 1 contraste
+cargo test            # 87: 17 storage + 20 workspace + 6 cierre + 4 widgets + 35 UI + 4 actualizaciones + 1 contraste
 cargo run             # datos reales
 NOTETAKE_DIR=/tmp/notetake-dev cargo run   # sandbox
 ```
@@ -126,6 +134,8 @@ NOTETAKE_DIR=/tmp/notetake-dev cargo run   # sandbox
 - `src/app.rs` — UI egui y estado de vista: barra de título propia, ajustes
   (tema, orden y carpetas), vistas de cuadernos y notas, búsqueda, menús
   contextuales y modales (incluidas las confirmaciones de borrado).
+- `src/share.rs` — compartir: zip recursivo de la carpeta de la nota y diálogo de
+  guardado con rfd (portal XDG).
 - `src/update.rs` — chequeo e instalación desde GitHub Releases (solo Linux).
 - `src/main.rs` — arranque, resolución del data dir, ventana e icono.
 - `CONTEXT.md` — vocabulario del dominio; las decisiones están en `docs/adr/`.
@@ -231,6 +241,8 @@ License, ver `assets/Inter-OFL.txt`.
 - Tema, orden, cuaderno elegido y sesión se guardan en el `app.ron` de eframe; si
   matás el proceso a mano justo después de cambiarlos, se pierde el cambio (la UI
   igual lo aplica en esa sesión).
+- «Compartir como .zip…» depende de `xdg-desktop-portal` para el diálogo; sin
+  portal el diálogo no aparece y no hay aviso (rfd no distingue cancelar de fallo).
 - Las actualizaciones confían en HTTPS: no se verifica checksum del `.deb`.
 - Actualizar un `.deb` depende de `pkexec` y `apt-get`; un `cargo install` en
   `~/.local`, de `dpkg-deb`.

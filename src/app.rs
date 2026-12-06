@@ -5,6 +5,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::closing::{Action, Closing, Intent};
+use crate::share;
 use crate::store;
 use crate::style;
 use crate::ui::{Icon, accent_button, icon_button, nav_button, paint_icon, snippet, title_job};
@@ -79,6 +80,13 @@ enum ConfirmAction {
     TrashNotebook,
 }
 
+/// Error mostrado en el modal genérico.
+#[derive(Clone)]
+struct ErrorDialog {
+    heading: String,
+    detail: String,
+}
+
 /// Alta o renombre de cuaderno pendiente de nombre.
 #[derive(Clone)]
 enum Prompt {
@@ -146,7 +154,7 @@ pub struct App {
     notebook: Option<String>,
     /// Lista de cuadernos o notas del cuaderno elegido.
     sidebar: SidebarView,
-    error: Option<String>,
+    error: Option<ErrorDialog>,
     hovered_row: Option<NoteId>,
     hovered_tab: Option<NoteId>,
     focus_search: bool,
@@ -259,7 +267,10 @@ impl App {
     fn new_note(&mut self) {
         self.commit_rename();
         let Some(notebook) = self.notebook.clone() else {
-            self.error = Some("Creá un cuaderno antes de crear una nota.".into());
+            self.fail(
+                "No se pudo crear la nota",
+                "Creá un cuaderno antes de crear una nota.",
+            );
             return;
         };
         match self.workspace.create(&notebook) {
@@ -269,7 +280,7 @@ impl App {
                 self.start_rename(id);
                 self.error = None;
             }
-            Err(err) => self.error = Some(format!("No se pudo crear la nota: {err}")),
+            Err(err) => self.fail("No se pudo crear la nota", err.to_string()),
         }
     }
 
@@ -286,7 +297,7 @@ impl App {
         let title = std::mem::take(&mut self.rename_text).trim().to_owned();
         match self.workspace.commit_rename(&title) {
             Ok(()) => self.error = None,
-            Err(err) => self.error = Some(format!("No se pudo renombrar: {err}")),
+            Err(err) => self.fail("No se pudo renombrar", err.to_string()),
         }
     }
 
@@ -314,15 +325,23 @@ impl App {
         }
         match self.save_note(id) {
             Ok(()) => self.error = None,
-            Err(err) => self.error = Some(format!("No se pudo guardar: {err}")),
+            Err(err) => self.fail("No se pudo guardar", err.to_string()),
         }
+    }
+
+    /// Modal genérico de errores. Reemplaza la vieja línea roja bajo las tabs.
+    fn fail(&mut self, heading: impl Into<String>, detail: impl Into<String>) {
+        self.error = Some(ErrorDialog {
+            heading: heading.into(),
+            detail: detail.into(),
+        });
     }
 
     fn trash_note(&mut self, id: NoteId) -> bool {
         match self.workspace.trash(id) {
             Ok(()) => true,
             Err(err) => {
-                self.error = Some(format!("No se pudo mover a la papelera: {err}"));
+                self.fail("No se pudo mover a la papelera", err.to_string());
                 false
             }
         }
@@ -585,7 +604,10 @@ impl App {
 
     fn open_dir(&mut self, path: &Path) {
         if let Err(err) = open_folder(path) {
-            self.error = Some(format!("No se pudo abrir «{}»: {err}", path.display()));
+            self.fail(
+                "No se pudo abrir la carpeta",
+                format!("«{}»: {err}", path.display()),
+            );
         }
     }
 
@@ -593,7 +615,92 @@ impl App {
         let trash = store::trash_dir(self.workspace.data_dir());
         match std::fs::create_dir_all(&trash) {
             Ok(()) => self.open_dir(&trash),
-            Err(err) => self.error = Some(format!("No se pudo crear la papelera: {err}")),
+            Err(err) => self.fail("No se pudo crear la papelera", err.to_string()),
+        }
+    }
+
+    /// Comprime la nota en el zip que elija el usuario y abre su carpeta.
+    fn share_note(&mut self, id: NoteId) {
+        let Some((dir, title)) = self
+            .workspace
+            .note(id)
+            .map(|note| (note.dir.clone(), note.title.clone()))
+        else {
+            self.fail("No se pudo compartir", "La nota ya no está en disco.");
+            return;
+        };
+        if !dir.is_dir() {
+            self.fail(
+                "No se pudo compartir",
+                format!("La carpeta «{}» ya no existe.", dir.display()),
+            );
+            return;
+        }
+        if !dir.join("note.md").is_file() {
+            self.fail(
+                "No se pudo compartir",
+                format!("La nota no tiene note.md en «{}».", dir.display()),
+            );
+            return;
+        }
+
+        // La nota se comparte tal como está en disco: no se guarda antes.
+        let Some(target) = share::ask_where(&title) else {
+            return;
+        };
+
+        match share::zip_note(&dir, &title, &target) {
+            Ok(skipped) => {
+                let parent = target
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let open_err = open_folder(&parent).err();
+                if !skipped.is_empty() {
+                    let list = skipped
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.fail(
+                        "Compartida con advertencias",
+                        format!("Se creó «{}», pero se saltearon:\n{list}", target.display()),
+                    );
+                } else if let Some(err) = open_err {
+                    self.fail(
+                        "No se pudo abrir la carpeta",
+                        format!(
+                            "El zip se creó en «{}», pero no se pudo abrir su carpeta: {err}",
+                            target.display()
+                        ),
+                    );
+                }
+            }
+            Err(err) => self.fail("No se pudo compartir", err.to_string()),
+        }
+    }
+
+    /// Abre la carpeta de la nota en el gestor de archivos.
+    fn open_note_folder(&mut self, id: NoteId) {
+        let Some(dir) = self.workspace.note(id).map(|note| note.dir.clone()) else {
+            self.fail(
+                "No se pudo abrir la carpeta",
+                "La nota ya no está en disco.",
+            );
+            return;
+        };
+        if !dir.is_dir() {
+            self.fail(
+                "No se pudo abrir la carpeta",
+                format!("La carpeta «{}» ya no existe.", dir.display()),
+            );
+            return;
+        }
+        if let Err(err) = open_folder(&dir) {
+            self.fail(
+                "No se pudo abrir la carpeta",
+                format!("«{}»: {err}", dir.display()),
+            );
         }
     }
 
@@ -686,7 +793,7 @@ impl App {
             Ok(()) => self.closing.finish(Action::CloseWindow),
             Err(err) => {
                 self.closing.cancel();
-                self.error = Some(format!("No se pudo reiniciar: {err}"));
+                self.fail("No se pudo reiniciar", err.to_string());
             }
         }
     }
@@ -815,6 +922,8 @@ impl App {
         let mut commit = false;
         let mut back = false;
         let mut open_trash = false;
+        let mut share = None;
+        let mut open_note_folder = None;
         let mut hovered = self.hovered_row;
 
         egui::Panel::left("notas")
@@ -1167,6 +1276,12 @@ impl App {
                                                                 Some(NoteAction::MoveTo(name)) => {
                                                                     move_to = Some((id, name))
                                                                 }
+                                                                Some(NoteAction::Share) => {
+                                                                    share = Some(id)
+                                                                }
+                                                                Some(NoteAction::OpenFolder) => {
+                                                                    open_note_folder = Some(id)
+                                                                }
                                                                 Some(NoteAction::Delete) => {
                                                                     delete = Some(id)
                                                                 }
@@ -1227,6 +1342,8 @@ impl App {
                                     Some(NoteAction::Open) => open = Some(id),
                                     Some(NoteAction::Rename) => rename = Some(id),
                                     Some(NoteAction::MoveTo(name)) => move_to = Some((id, name)),
+                                    Some(NoteAction::Share) => share = Some(id),
+                                    Some(NoteAction::OpenFolder) => open_note_folder = Some(id),
                                     Some(NoteAction::Delete) => delete = Some(id),
                                     None => {}
                                 }
@@ -1278,13 +1395,19 @@ impl App {
         if let Some(id) = open {
             self.workspace.open(id);
         }
+        if let Some(id) = share {
+            self.share_note(id);
+        }
+        if let Some(id) = open_note_folder {
+            self.open_note_folder(id);
+        }
         if let Some(id) = delete {
             self.request_delete_note(id);
         }
         if let Some((id, notebook)) = move_to
             && let Err(err) = self.workspace.move_note(id, &notebook)
         {
-            self.error = Some(format!("No se pudo mover la nota: {err}"));
+            self.fail("No se pudo mover la nota", err.to_string());
         }
         if let Some(notebook) = rename_notebook {
             self.request_rename_notebook(notebook);
@@ -1307,11 +1430,6 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| {
             self.tabs_bar(ui);
             ui.separator();
-
-            if let Some(error) = self.error.clone() {
-                ui.add_space(6.0);
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
 
             let Some(id) = self.workspace.active() else {
                 ui.allocate_ui_with_layout(
@@ -1338,6 +1456,7 @@ impl App {
             ui.add_space(18.0);
             let editor_id = egui::Id::unique("cuerpo-editor");
             let menu_key = editor_id.with("seleccion-menu");
+            let mut menu_action = None;
             // egui colapsa la selección al presionar el botón secundario: la
             // guardamos antes de que el TextEdit procese el click.
             if ui.input(|input| input.pointer.secondary_pressed())
@@ -1389,12 +1508,19 @@ impl App {
                                 state.store(ui.ctx(), editor_id);
                             }
                             let changed = body.changed();
-                            let menu_changed = editor_context_menu(&body, &mut note.body, menu_key);
+                            let menu = editor_context_menu(&body, &mut note.body, menu_key);
+                            menu_action = menu.action;
                             ui.add_space(32.0);
-                            changed || menu_changed
+                            changed || menu.body_changed
                         });
                     });
                 });
+
+            match menu_action {
+                Some(EditorAction::Share) => self.share_note(id),
+                Some(EditorAction::OpenFolder) => self.open_note_folder(id),
+                None => {}
+            }
         });
     }
 
@@ -1403,7 +1529,6 @@ impl App {
             return;
         };
         let mut action = None;
-        let error = self.error.clone();
 
         let response = egui::Modal::new(egui::Id::unique("confirmar-eliminar")).show(ctx, |ui| {
             ui.set_max_width(380.0);
@@ -1422,9 +1547,6 @@ impl App {
                         ));
                     } else {
                         ui.label(format!("«{}» se moverá a la papelera.", note.title));
-                    }
-                    if let Some(error) = error {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1471,9 +1593,6 @@ impl App {
                             ),
                         );
                     }
-                    if let Some(error) = error {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Mover todo a la papelera").clicked() {
@@ -1505,7 +1624,7 @@ impl App {
                             self.confirm = None;
                         }
                     }
-                    Err(err) => self.error = Some(format!("No se pudo guardar: {err}")),
+                    Err(err) => self.fail("No se pudo guardar", err.to_string()),
                 }
             }
             Some(ConfirmAction::TrashNote) => {
@@ -1529,7 +1648,7 @@ impl App {
                         self.confirm = None;
                         self.sync_notebook();
                     }
-                    Err(err) => self.error = Some(format!("No se pudo mover el cuaderno: {err}")),
+                    Err(err) => self.fail("No se pudo mover el cuaderno", err.to_string()),
                 }
             }
             None => {}
@@ -1637,16 +1756,12 @@ impl App {
         };
 
         let title = note.title.clone();
-        let error = self.error.clone();
         let mut choice = None;
 
         let response = egui::Modal::new(egui::Id::unique("cambios-sin-guardar")).show(ctx, |ui| {
             ui.set_max_width(380.0);
             ui.heading("Cambios sin guardar");
             ui.label(format!("«{title}» tiene cambios sin guardar."));
-            if let Some(error) = error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if accent_button(ui, "Guardar").clicked() {
@@ -1673,7 +1788,7 @@ impl App {
                 }
                 Err(err) => {
                     // Queda sucia y el modal sigue abierto para reintentar.
-                    self.error = Some(format!("No se pudo guardar: {err}"));
+                    self.fail("No se pudo guardar", err.to_string());
                 }
             },
             Some(Choice::Discard) => {
@@ -1682,6 +1797,25 @@ impl App {
             }
             Some(Choice::Cancel) => self.closing.cancel(),
             None => {}
+        }
+    }
+
+    fn error_modal(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.error.clone() else {
+            return;
+        };
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::unique("error")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.heading(&dialog.heading);
+            ui.label(&dialog.detail);
+            ui.add_space(8.0);
+            if accent_button(ui, "Cerrar").clicked() {
+                close = true;
+            }
+        });
+        if close || response.should_close() {
+            self.error = None;
         }
     }
 
@@ -1807,6 +1941,7 @@ impl App {
         self.notebook_prompt(&ctx);
         self.unsaved_modal(&ctx);
         self.update_modal(&ctx);
+        self.error_modal(&ctx);
 
         // Asegura el frame siguiente, donde se manda el `Close` real.
         if self.closing.is_pending() {
@@ -1888,6 +2023,8 @@ enum NoteAction {
     Open,
     Rename,
     MoveTo(String),
+    Share,
+    OpenFolder,
     Delete,
 }
 
@@ -1930,6 +2067,13 @@ fn note_menu(ui: &mut egui::Ui, notebook: &str, notebooks: &[String]) -> Option<
             }
         });
     }
+    if ui.button("Compartir como .zip…").clicked() {
+        action = Some(NoteAction::Share);
+    }
+    if ui.button("Abrir carpeta de la nota").clicked() {
+        action = Some(NoteAction::OpenFolder);
+    }
+    ui.separator();
     if ui.button("Mover a papelera").clicked() {
         action = Some(NoteAction::Delete);
     }
@@ -1939,12 +2083,29 @@ fn note_menu(ui: &mut egui::Ui, notebook: &str, notebooks: &[String]) -> Option<
     action
 }
 
-/// Menú contextual del editor. Devuelve `true` si el cuerpo cambió.
-fn editor_context_menu(response: &egui::Response, body: &mut String, menu_key: egui::Id) -> bool {
+/// Acción del menú del editor que no vive dentro del texto.
+#[derive(Clone, Copy)]
+enum EditorAction {
+    Share,
+    OpenFolder,
+}
+
+struct EditorMenu {
+    body_changed: bool,
+    action: Option<EditorAction>,
+}
+
+/// Menú contextual del editor. Devuelve si el cuerpo cambió y si se pidió una acción.
+fn editor_context_menu(
+    response: &egui::Response,
+    body: &mut String,
+    menu_key: egui::Id,
+) -> EditorMenu {
     use egui::TextBuffer as _;
 
     let mut changed = false;
     let mut acted = false;
+    let mut action = None;
 
     response.context_menu(|ui| {
         let ctx = ui.ctx().clone();
@@ -2003,8 +2164,18 @@ fn editor_context_menu(response: &egui::Response, body: &mut String, menu_key: e
             acted = true;
         }
 
+        ui.separator();
+        if ui.button("Compartir como .zip…").clicked() {
+            action = Some(EditorAction::Share);
+        }
+        if ui.button("Abrir carpeta de la nota").clicked() {
+            action = Some(EditorAction::OpenFolder);
+        }
+
         if acted {
             state.store(&ctx, id);
+        }
+        if acted || action.is_some() {
             ui.close();
         }
     });
@@ -2012,7 +2183,10 @@ fn editor_context_menu(response: &egui::Response, body: &mut String, menu_key: e
     if acted {
         response.request_focus();
     }
-    changed
+    EditorMenu {
+        body_changed: changed,
+        action,
+    }
 }
 
 fn pasted_text() -> Option<String> {
