@@ -42,6 +42,17 @@ las filas de la lista muestran título y primera línea, y el punto teal junto a
 nombre indica cambios sin guardar. La nota abierta se marca con una regla teal
 en el margen izquierdo; en el modal, «Guardar» es la acción primaria.
 
+Los controles usan esquinas de 8 px y las superficies flotantes (menús, modales y
+la píldora de formato) de 12 px, con una sombra suave solo en esas capas. El
+buscador lleva lupa, las filas ícono de carpeta o nota y cada modal un ícono en
+el título más una «×» para cerrar. Los íconos
+son trazos de 1.5 px dibujados en código, sin fuente ni dependencia extra.
+
+Hover, selección, entradas de menús y modales y los cambios de vista y de tema se
+animan en 100–140 ms. La app respeta «reducir movimiento» de GNOME: lee
+`enable-animations` con `gsettings` al arrancar y, si está apagado, todo cambia de
+inmediato. No se sondea en vivo: cambiar la preferencia requiere reiniciar.
+
 | Atajo | Acción |
 |---|---|
 | `Ctrl+N` | Nueva nota en el cuaderno elegido y renombre inline de la fila |
@@ -288,6 +299,12 @@ License, ver `assets/Inter-OFL.txt`.
   igual lo aplica en esa sesión).
 - «Compartir como .zip…» depende de `xdg-desktop-portal` para el diálogo; sin
   portal el diálogo no aparece y no hay aviso (rfd no distingue cancelar de fallo).
+- Los fundidos de menús y modales animan la entrada; el cierre es instantáneo
+  porque el ciclo de vida lo maneja egui. El cambio de vista funde el panel
+  nuevo, no dibuja dos vistas a la vez.
+- «Reducir movimiento» se detecta solo por `gsettings` de GNOME al arrancar. En
+  otros escritorios o instalaciones sin `gsettings` las animaciones siguen
+  activas.
 - El respeto de saltos simples en el preview se hace preprocesando una copia del
   markdown. Los bloques de código cercados e indentados quedan intactos, pero
   casos raros (HTML en bloque, definiciones de referencia) podrían cambiar.

@@ -27,9 +27,29 @@ pub const EDITOR_FONT_SIZE: f32 = 15.0;
 /// Duración del destello al guardar.
 pub const SAVE_FLASH_MS: u64 = 180;
 
+/// Radio de controles: botones, tabs, filas e hover de íconos.
+pub const RADIUS_CONTROL: u8 = 8;
+
+/// Radio de superficies elevadas: menús, popups, modales y píldoras.
+pub const RADIUS_SURFACE: u8 = 12;
+
+/// Escala de espaciado compartida por los contenedores.
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 8.0;
+
+/// Duraciones de movimiento, en segundos.
+pub const MOTION_FAST: f32 = 0.12;
+pub const MOTION_VIEW: f32 = 0.14;
+pub const MOTION_THEME: f32 = 0.12;
+
 /// Teal legible sobre el fondo del tema actual (punto, regla y destello).
 pub fn accent(visuals: &Visuals) -> Color32 {
     palette(visuals.dark_mode).accent_ink
+}
+
+/// Fondo del lienzo del tema, para el fundido al cambiar de tema.
+pub fn canvas_color(dark: bool) -> Color32 {
+    palette(dark).canvas
 }
 
 /// Relleno de la fila y el tab activos: más suave que la selección de texto,
@@ -38,11 +58,26 @@ pub fn active_fill(visuals: &Visuals) -> Color32 {
     ACCENT.gamma_multiply(palette(visuals.dark_mode).active_alpha)
 }
 
-/// Instala fuentes y estilo para los dos temas.
-pub fn install(ctx: &egui::Context) {
+/// Instala fuentes y estilo para los dos temas. Con movimiento reducido, las
+/// transiciones globales de egui quedan en cero.
+pub fn install(ctx: &egui::Context, reduced_motion: bool) {
     install_fonts(ctx);
-    ctx.set_style_of(egui::Theme::Light, style(Visuals::light()));
-    ctx.set_style_of(egui::Theme::Dark, style(Visuals::dark()));
+    ctx.set_style_of(egui::Theme::Light, style(Visuals::light(), reduced_motion));
+    ctx.set_style_of(egui::Theme::Dark, style(Visuals::dark(), reduced_motion));
+}
+
+/// Sombra suave de capas flotantes, distinta por tema.
+fn floating_shadow(dark: bool) -> Shadow {
+    Shadow {
+        offset: [0, 4],
+        blur: if dark { 18 } else { 16 },
+        spread: 0,
+        color: if dark {
+            Color32::from_black_alpha(120)
+        } else {
+            Color32::from_rgba_unmultiplied(0x1a, 0x23, 0x32, 28)
+        },
+    }
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -117,7 +152,7 @@ fn palette(dark: bool) -> Palette {
     }
 }
 
-fn style(mut visuals: Visuals) -> Style {
+fn style(mut visuals: Visuals, reduced_motion: bool) -> Style {
     let p = palette(visuals.dark_mode);
 
     visuals.panel_fill = p.canvas;
@@ -128,10 +163,10 @@ fn style(mut visuals: Visuals) -> Style {
     visuals.code_bg_color = p.field;
     visuals.weak_text_color = Some(p.weak);
     visuals.window_stroke = Stroke::new(1.0, p.hairline);
-    visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.menu_corner_radius = CornerRadius::same(8);
-    visuals.window_shadow = Shadow::NONE;
-    visuals.popup_shadow = Shadow::NONE;
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_SURFACE);
+    visuals.menu_corner_radius = CornerRadius::same(RADIUS_SURFACE);
+    visuals.window_shadow = floating_shadow(visuals.dark_mode);
+    visuals.popup_shadow = floating_shadow(visuals.dark_mode);
     visuals.hyperlink_color = p.accent_ink;
     visuals.selection.bg_fill = ACCENT.gamma_multiply(p.selection_alpha);
     // `selection.stroke` pinta el texto seleccionado y el borde del editor con
@@ -147,7 +182,7 @@ fn style(mut visuals: Visuals) -> Style {
         &mut widgets.active,
         &mut widgets.open,
     ] {
-        widget.corner_radius = CornerRadius::same(6);
+        widget.corner_radius = CornerRadius::same(RADIUS_CONTROL);
     }
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.hairline);
@@ -199,14 +234,14 @@ fn style(mut visuals: Visuals) -> Style {
             FontId::new(EDITOR_FONT_SIZE, FontFamily::Proportional),
         ),
     ]);
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(8.0, 3.0);
-    style.spacing.menu_margin = Margin::same(6);
-    style.spacing.window_margin = Margin::same(10);
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.menu_margin = Margin::same(10);
+    style.spacing.window_margin = Margin::same(14);
     style.spacing.interact_size.y = 24.0;
     style.spacing.extra_text_line_spacing = 4.0;
     style.spacing.scroll = scroll();
-    style.animation_time = 0.12;
+    style.animation_time = if reduced_motion { 0.0 } else { MOTION_FAST };
     style
 }
 

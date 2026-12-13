@@ -37,6 +37,12 @@ nuevos se agregan acá antes de nombrar un módulo.
 - **Acción de formato**: cambio del cuerpo disparado por la barra o por
   `Ctrl+B` / `Ctrl+I`. Deja la nota sucia y se deshace con `Ctrl+Z` desde una
   pila propia, separada del undo nativo del `TextEdit`.
+- **Superficie elevada**: menú, popup, modal o píldora flotante; usa radio 12 y
+  sombra suave. Los controles planos usan radio 8.
+- **Movimiento reducido**: preferencia del escritorio (`enable-animations` de
+  GNOME) que apaga hover, fades y transiciones. Se lee una vez al arrancar.
+- **Fundido de vista**: opacidad animada del panel central al cambiar entre
+  editor, dividido y preview. No anima el layout ni dibuja la vista saliente.
 - **Modo**: editor, dividido o vista previa. Es global y se persiste en `app.ron`.
 
 Las decisiones de arquitectura están en [`docs/adr/`](docs/adr/).

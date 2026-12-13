@@ -156,6 +156,66 @@ pub(crate) enum Icon {
     Image,
     Table,
     Rule,
+    Search,
+    Notebook,
+    Folder,
+    Note,
+    Pencil,
+    Warning,
+    Refresh,
+}
+
+/// Interpola un color en sRGB, útil para fundidos de hover.
+pub(crate) fn mix(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(
+        channel(from.r(), to.r()),
+        channel(from.g(), to.g()),
+        channel(from.b(), to.b()),
+        channel(from.a(), to.a()),
+    )
+}
+
+/// Progreso 0..1 de un hover/presión, suavizado por frame.
+///
+/// Arranca en el estado actual para no animar el primer frame, y usa
+/// `style.animation_time` (cero con movimiento reducido).
+pub(crate) fn hover_amount(ui: &egui::Ui, id: egui::Id, target: f32) -> f32 {
+    let target = target.clamp(0.0, 1.0);
+    let key = id.with("anim-hover");
+    let duration = ui.style().animation_time;
+    let current = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(key))
+        .unwrap_or(target);
+    if duration <= 0.0 {
+        ui.ctx().data_mut(|data| data.insert_temp(key, target));
+        return target;
+    }
+    let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
+    let step = dt / duration;
+    let next = if current < target {
+        (current + step).min(target)
+    } else {
+        (current - step).max(target)
+    };
+    ui.ctx().data_mut(|data| data.insert_temp(key, next));
+    if (next - target).abs() > 0.001 {
+        ui.ctx().request_repaint();
+    }
+    next
+}
+
+/// Ícono decorativo centrado, para estados vacíos.
+pub(crate) fn empty_icon(ui: &mut egui::Ui, icon: Icon, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    paint_icon(
+        ui.painter(),
+        icon,
+        rect,
+        ui.visuals().weak_text_color().gamma_multiply(0.65),
+    );
 }
 
 /// Botón cuadrado con ícono dibujado (la fuente por defecto no tiene estos glifos).
@@ -167,21 +227,28 @@ pub(crate) fn icon_button(
     danger: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
-    let hovered = response.hovered();
-    let color = if danger && hovered {
-        egui::Color32::WHITE
-    } else if hovered {
-        ui.visuals().strong_text_color()
+    let target = if response.hovered() || response.is_pointer_button_down_on() {
+        1.0
     } else {
-        ui.visuals().weak_text_color()
+        0.0
     };
-    if hovered {
+    let t = hover_amount(ui, response.id, target);
+    let base = ui.visuals().weak_text_color();
+    let color = if danger && t > 0.5 {
+        egui::Color32::WHITE
+    } else if t > 0.0 {
+        mix(ui.visuals().strong_text_color(), base, 1.0 - t)
+    } else {
+        base
+    };
+    if t > 0.001 {
         let fill = if danger {
             egui::Color32::from_rgb(190, 60, 55)
         } else {
             ui.visuals().widgets.hovered.weak_bg_fill
         };
-        ui.painter().rect_filled(rect, 4.0, fill);
+        ui.painter()
+            .rect_filled(rect, style::RADIUS_CONTROL, fill.gamma_multiply(t));
     }
     paint_icon(ui.painter(), icon, rect, color);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
@@ -197,21 +264,30 @@ pub(crate) fn mode_button(
     active: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
-    let hovered = response.hovered();
-    let color = if active {
-        style::accent(ui.visuals())
-    } else if hovered {
-        ui.visuals().strong_text_color()
+    let target = if response.hovered() || response.is_pointer_button_down_on() {
+        1.0
     } else {
-        ui.visuals().weak_text_color()
+        0.0
     };
-    if active || hovered {
-        let fill = if active {
-            style::active_fill(ui.visuals())
-        } else {
-            ui.visuals().widgets.hovered.weak_bg_fill
-        };
-        ui.painter().rect_filled(rect, 6.0, fill);
+    let hover = hover_amount(ui, response.id.with("hover"), target);
+    let active_t = hover_amount(
+        ui,
+        response.id.with("activo"),
+        if active { 1.0 } else { 0.0 },
+    );
+    let weak = ui.visuals().weak_text_color();
+    let strong = ui.visuals().strong_text_color();
+    let accent = style::accent(ui.visuals());
+    let color = mix(mix(weak, strong, hover), accent, active_t);
+    if hover > 0.001 {
+        let fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        ui.painter()
+            .rect_filled(rect, style::RADIUS_CONTROL, fill.gamma_multiply(hover));
+    }
+    if active_t > 0.001 {
+        let fill = style::active_fill(ui.visuals());
+        ui.painter()
+            .rect_filled(rect, style::RADIUS_CONTROL, fill.gamma_multiply(active_t));
     }
     paint_icon(ui.painter(), icon, rect, color);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
@@ -223,9 +299,14 @@ pub(crate) fn mode_button(
 pub(crate) fn nav_button(ui: &mut egui::Ui, icon: Icon, text: &str, label: &str) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    let target = if response.hovered() { 1.0 } else { 0.0 };
+    let t = hover_amount(ui, response.id, target);
+    if t > 0.001 {
+        ui.painter().rect_filled(
+            rect,
+            style::RADIUS_CONTROL,
+            ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(t),
+        );
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 14.0, rect.center().y),
@@ -235,7 +316,7 @@ pub(crate) fn nav_button(ui: &mut egui::Ui, icon: Icon, text: &str, label: &str)
         ui.painter(),
         icon,
         icon_rect,
-        ui.visuals().weak_text_color(),
+        mix(ui.visuals().weak_text_color(), ui.visuals().text_color(), t),
     );
     ui.painter().text(
         egui::pos2(rect.left() + 28.0, rect.center().y),
@@ -682,6 +763,123 @@ pub(crate) fn paint_icon(
             for dx in [-0.12, 0.0, 0.12] {
                 painter.circle_filled(center + egui::vec2(s * dx, -s * 0.14), s * 0.028, color);
             }
+        }
+        Icon::Search => {
+            let lens = center + egui::vec2(-s * 0.04, -s * 0.04);
+            painter.circle_stroke(lens, s * 0.15, stroke);
+            painter.line_segment(
+                [
+                    lens + egui::vec2(s * 0.11, s * 0.11),
+                    center + egui::vec2(s * 0.2, s * 0.2),
+                ],
+                stroke,
+            );
+        }
+        Icon::Notebook => {
+            let body = egui::Rect::from_center_size(center, egui::vec2(s * 0.36, s * 0.42));
+            painter.rect_stroke(body, 2, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(body.left() + s * 0.08, body.top()),
+                    egui::pos2(body.left() + s * 0.08, body.bottom()),
+                ],
+                stroke,
+            );
+            for dy in [0.04, 0.12] {
+                painter.line_segment(
+                    [
+                        egui::pos2(body.left() + s * 0.14, center.y + s * dy),
+                        egui::pos2(body.right() - s * 0.06, center.y + s * dy),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Folder => {
+            let left = center.x - s * 0.21;
+            let right = center.x + s * 0.21;
+            let top = center.y - s * 0.16;
+            let bottom = center.y + s * 0.17;
+            let folder = vec![
+                egui::pos2(left, top + s * 0.06),
+                egui::pos2(left + s * 0.12, top + s * 0.06),
+                egui::pos2(left + s * 0.16, top + s * 0.13),
+                egui::pos2(right, top + s * 0.13),
+                egui::pos2(right, bottom),
+                egui::pos2(left, bottom),
+            ];
+            painter.add(egui::Shape::closed_line(folder, stroke));
+        }
+        Icon::Note => {
+            let body = egui::Rect::from_center_size(center, egui::vec2(s * 0.34, s * 0.42));
+            painter.rect_stroke(body, 2, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(body.right() - s * 0.1, body.top()),
+                    egui::pos2(body.right() - s * 0.1, body.top() + s * 0.1),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(body.right() - s * 0.1, body.top() + s * 0.1),
+                    egui::pos2(body.right(), body.top() + s * 0.1),
+                ],
+                stroke,
+            );
+            for dy in [0.06, 0.14] {
+                painter.line_segment(
+                    [
+                        egui::pos2(body.left() + s * 0.06, center.y + s * dy),
+                        egui::pos2(body.right() - s * 0.06, center.y + s * dy),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Pencil => {
+            let body = vec![
+                center + egui::vec2(-s * 0.18, s * 0.1),
+                center + egui::vec2(s * 0.02, -s * 0.1),
+                center + egui::vec2(s * 0.1, -s * 0.02),
+                center + egui::vec2(-s * 0.1, s * 0.18),
+            ];
+            painter.add(egui::Shape::closed_line(body, stroke));
+            let tip = vec![
+                center + egui::vec2(-s * 0.18, s * 0.1),
+                center + egui::vec2(-s * 0.1, s * 0.18),
+                center + egui::vec2(-s * 0.23, s * 0.21),
+            ];
+            painter.add(egui::Shape::closed_line(tip, stroke));
+        }
+        Icon::Warning => {
+            let triangle = vec![
+                center + egui::vec2(0.0, -s * 0.2),
+                center + egui::vec2(s * 0.2, s * 0.18),
+                center + egui::vec2(-s * 0.2, s * 0.18),
+            ];
+            painter.add(egui::Shape::closed_line(triangle, stroke));
+            painter.line_segment(
+                [
+                    center + egui::vec2(0.0, -s * 0.08),
+                    center + egui::vec2(0.0, s * 0.03),
+                ],
+                stroke,
+            );
+            painter.circle_filled(center + egui::vec2(0.0, s * 0.11), s * 0.03, color);
+        }
+        Icon::Refresh => {
+            let radius = s * 0.17;
+            let mut points = Vec::with_capacity(12);
+            for i in 0..=10 {
+                let t = i as f32 / 10.0;
+                let angle = -0.6 * std::f32::consts::PI + t * 1.55 * std::f32::consts::PI;
+                points.push(center + egui::vec2(radius * angle.cos(), radius * angle.sin()));
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            let tip = center + egui::vec2(-radius * 0.55, -radius * 0.75);
+            painter.line_segment([tip, tip + egui::vec2(s * 0.09, 0.0)], stroke);
+            painter.line_segment([tip, tip + egui::vec2(0.0, s * 0.09)], stroke);
         }
         Icon::Preview => {
             let half_w = s * 0.24;

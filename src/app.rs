@@ -11,8 +11,8 @@ use crate::share;
 use crate::store;
 use crate::style;
 use crate::ui::{
-    Icon, accent_button, icon_button, mode_button, nav_button, paint_icon, snippet,
-    snippet_markdown, title_job,
+    Icon, accent_button, empty_icon, hover_amount, icon_button, mode_button, nav_button,
+    paint_icon, snippet, snippet_markdown, title_job,
 };
 use crate::update::{self, InstallKind};
 use crate::workspace::{NoteId, Order, Workspace};
@@ -31,12 +31,12 @@ const ZOOM_STEP: f32 = 0.1;
 
 /// Medidas de la píldora de formato.
 const FORMAT_BUTTON: f32 = 26.0;
-const FORMAT_GAP: f32 = 2.0;
+const FORMAT_GAP: f32 = 4.0;
 const FORMAT_BUTTONS: usize = 14;
-const FORMAT_MARGIN_X: f32 = 16.0;
-const FORMAT_MARGIN_Y: f32 = 6.0;
+const FORMAT_MARGIN_X: f32 = 20.0;
+const FORMAT_MARGIN_Y: f32 = 8.0;
 /// Espacio reservado a la derecha para `mode_buttons`.
-const MODE_BUTTONS_WIDTH: f32 = 148.0;
+const MODE_BUTTONS_WIDTH: f32 = 156.0;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Persisted {
@@ -136,6 +136,70 @@ fn editor_id() -> egui::Id {
     egui::Id::unique("cuerpo-editor")
 }
 
+/// Curva de salida suave para los fundidos.
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t)
+}
+
+/// Progreso 0..1 de un elemento que se abre con fundido.
+///
+/// La primera vez que se ve abierto arranca en 0; con `duration <= 0` (movimiento
+/// reducido) devuelve 1 de inmediato.
+fn fade_in(ctx: &egui::Context, id: egui::Id, open: bool, duration: f32) -> f32 {
+    if duration <= 0.0 {
+        return 1.0;
+    }
+    let open_key = id.with("fade-abierto");
+    let start_key = id.with("fade-inicio");
+    let now = ctx.input(|input| input.time);
+    let was_open = ctx
+        .data(|data| data.get_temp::<bool>(open_key))
+        .unwrap_or(false);
+
+    if !open {
+        if was_open {
+            ctx.data_mut(|data| data.insert_temp(open_key, false));
+        }
+        return 1.0;
+    }
+    if !was_open {
+        ctx.data_mut(|data| {
+            data.insert_temp(open_key, true);
+            data.insert_temp(start_key, now);
+        });
+        ctx.request_repaint();
+        return 0.0;
+    }
+
+    let start = ctx
+        .data(|data| data.get_temp::<f64>(start_key))
+        .unwrap_or(now);
+    let progress = ease_out(((now - start) / duration as f64) as f32);
+    if progress < 1.0 {
+        ctx.request_repaint();
+    }
+    progress
+}
+
+/// «Reducir movimiento» del sistema, leído una sola vez.
+fn system_reduced_motion() -> bool {
+    if cfg!(test) {
+        // Los tests no dependen de gsettings ni de esperar frames de animación.
+        return true;
+    }
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "false")
+            .unwrap_or(false)
+    })
+}
+
 /// Clave donde se guarda la última selección del editor.
 fn format_selection_key() -> egui::Id {
     editor_id().with("seleccion-formato")
@@ -147,14 +211,14 @@ fn format_width(panel_width: f32) -> f32 {
 }
 
 fn format_per_row(width: f32) -> usize {
-    let inner = (width - 8.0).max(FORMAT_BUTTON);
+    let inner = (width - 12.0).max(FORMAT_BUTTON);
     (((inner + FORMAT_GAP) / (FORMAT_BUTTON + FORMAT_GAP)).floor() as usize).max(1)
 }
 
 /// Alto real de la píldora según cuántas filas ocupe.
 fn format_bar_height(width: f32) -> f32 {
     let rows = FORMAT_BUTTONS.div_ceil(format_per_row(width));
-    rows as f32 * FORMAT_BUTTON + (rows.saturating_sub(1)) as f32 * FORMAT_GAP + 6.0
+    rows as f32 * FORMAT_BUTTON + (rows.saturating_sub(1)) as f32 * FORMAT_GAP + 8.0
 }
 
 #[derive(Clone, Copy)]
@@ -278,6 +342,16 @@ pub struct App {
     format_undo: Vec<FormatUndo>,
     /// El próximo frame devuelve el foco al editor.
     focus_editor: bool,
+    /// El escritorio pide reducir el movimiento.
+    reduced_motion: bool,
+    /// Inicio del fundido al cambiar de vista.
+    view_fade: Option<std::time::Instant>,
+    /// Inicio del fundido de tema, con el color del tema saliente.
+    theme_fade: Option<(egui::Color32, std::time::Instant)>,
+    /// Inicio del fundido del modal abierto.
+    modal_fade: Option<std::time::Instant>,
+    /// Había un modal abierto en el frame anterior.
+    modal_was_open: bool,
     preview: preview::State,
     last_editor_scroll: preview::Metrics,
     last_preview_scroll: preview::Metrics,
@@ -309,7 +383,7 @@ impl App {
         // El estilo debe estar listo antes del primer frame: el Ui raíz se crea
         // con el estilo vigente y una nota restaurada ya pide el estilo "editor".
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        style::install(&cc.egui_ctx);
+        style::install(&cc.egui_ctx, app.reduced_motion);
         cc.egui_ctx.set_theme(app.theme.preference());
         app.applied_theme = Some(app.theme);
 
@@ -343,6 +417,11 @@ impl App {
             zoom_wheel: 0.0,
             format_undo: Vec::new(),
             focus_editor: false,
+            reduced_motion: system_reduced_motion(),
+            view_fade: None,
+            theme_fade: None,
+            modal_fade: None,
+            modal_was_open: false,
             preview: preview::State::default(),
             last_editor_scroll: preview::Metrics::default(),
             last_preview_scroll: preview::Metrics::default(),
@@ -588,22 +667,24 @@ impl App {
         }
         if has_note {
             if toggle_preview {
-                self.mode = if self.mode == ViewMode::Preview {
+                let next = if self.mode == ViewMode::Preview {
                     ViewMode::Editor
                 } else {
                     ViewMode::Preview
                 };
+                self.change_mode(next);
             }
             if toggle_split {
-                self.mode = if self.mode == ViewMode::Split {
+                let next = if self.mode == ViewMode::Split {
                     ViewMode::Editor
                 } else {
                     ViewMode::Split
                 };
+                self.change_mode(next);
             }
         }
         if exit_preview {
-            self.mode = ViewMode::Editor;
+            self.change_mode(ViewMode::Editor);
         }
     }
 
@@ -669,7 +750,7 @@ impl App {
             .frame(
                 egui::Frame::NONE
                     .fill(ui.visuals().faint_bg_color)
-                    .inner_margin(egui::Margin::symmetric(2, 0)),
+                    .inner_margin(egui::Margin::symmetric(8, 0)),
             )
             .show(ui, |ui| {
                 let bar = ui.max_rect();
@@ -681,11 +762,11 @@ impl App {
                 );
 
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(style::SPACE_XS);
                     self.settings_button(ui);
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if icon_button(ui, Icon::Close, 30.0, "Cerrar", true).clicked() {
                             self.request_close_window(ui.ctx());
                         }
@@ -701,7 +782,7 @@ impl App {
                             ui.ctx()
                                 .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(style::SPACE_XS);
                     });
                 });
 
@@ -736,9 +817,15 @@ impl App {
         let mut open_trash = false;
         let kind = self.install_kind;
         let mut check = false;
+        let popup_id = egui::Popup::default_response_id(&response);
+        if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
+            fade_in(ui.ctx(), popup_id, false, self.motion_fast());
+        }
 
         egui::Popup::menu(&response).show(|ui| {
-            ui.set_min_width(190.0);
+            let fade = fade_in(ui.ctx(), popup_id, true, self.motion_fast());
+            ui.set_opacity(fade);
+            ui.set_min_width(210.0);
             ui.menu_button("Tema", |ui| {
                 for option in Theme::ALL {
                     if ui.radio(theme == option, option.label()).clicked() {
@@ -1000,7 +1087,7 @@ impl App {
         let mut hovered_tab = None;
         let prev_hover = self.hovered_tab;
 
-        ui.add_space(2.0);
+        ui.add_space(6.0);
         egui::ScrollArea::horizontal()
             .id_salt("tabs")
             .show(ui, |ui| {
@@ -1014,7 +1101,7 @@ impl App {
                     }
                 });
             });
-        ui.add_space(2.0);
+        ui.add_space(6.0);
 
         self.hovered_tab = hovered_tab;
         if let Some(id) = close_tab {
@@ -1038,24 +1125,32 @@ impl App {
         let dirty = self.workspace.is_dirty(id);
         let show_close = active || prev_hover == Some(id);
 
-        let fill = if active {
+        let t = hover_amount(
+            ui,
+            egui::Id::unique(("tab-activo", id)),
+            if active || prev_hover == Some(id) {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        let base = if active {
             style::active_fill(ui.visuals())
-        } else if prev_hover == Some(id) {
-            ui.visuals().widgets.hovered.weak_bg_fill
         } else {
-            egui::Color32::TRANSPARENT
+            ui.visuals().widgets.hovered.weak_bg_fill
         };
+        let fill = base.gamma_multiply(t);
         let mut close = None;
 
         let response = egui::Frame::new()
             .fill(fill)
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 4))
+            .corner_radius(style::RADIUS_CONTROL)
+            .inner_margin(egui::Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 // 200 = 180 de texto + márgenes + el `×`.
-                ui.set_max_width(200.0);
+                ui.set_max_width(216.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let color = if active {
                         ui.visuals().text_color()
                     } else {
@@ -1124,7 +1219,7 @@ impl App {
             .frame(
                 egui::Frame::NONE
                     .fill(ui.visuals().faint_bg_color)
-                    .inner_margin(egui::Margin::symmetric(8, 8)),
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
             )
             .show(ui, |ui| {
                 let current = self.notebook.clone();
@@ -1135,14 +1230,30 @@ impl App {
                     let button_w = 26.0;
                     let search_w = (ui.available_width() - button_w - 6.0).max(60.0);
                     let search = ui.add_sized(
-                        egui::vec2(search_w, 24.0),
+                        egui::vec2(search_w, 26.0),
                         egui::TextEdit::singleline(&mut self.search)
                             .hint_text(if show_notebooks {
                                 "Buscar cuaderno…"
                             } else {
                                 "Buscar…  (Ctrl+F)"
                             })
+                            .margin(egui::Margin {
+                                left: 24,
+                                right: 6,
+                                top: 4,
+                                bottom: 4,
+                            })
                             .desired_width(search_w),
+                    );
+                    let icon_rect = egui::Rect::from_center_size(
+                        egui::pos2(search.rect.left() + 12.0, search.rect.center().y),
+                        egui::vec2(14.0, 14.0),
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        Icon::Search,
+                        icon_rect,
+                        ui.visuals().weak_text_color(),
                     );
                     if std::mem::take(&mut self.focus_search) {
                         search.request_focus();
@@ -1152,7 +1263,7 @@ impl App {
                     } else {
                         ("Nueva nota (Ctrl+N)", false)
                     };
-                    if icon_button(ui, Icon::Plus, 24.0, tip, false).clicked() {
+                    if icon_button(ui, Icon::Plus, 26.0, tip, false).clicked() {
                         if new_notebook {
                             create_notebook = true;
                         } else {
@@ -1205,8 +1316,8 @@ impl App {
                                             ui.set_min_height(40.0);
                                             egui::Frame::NONE
                                                 .inner_margin(egui::Margin {
-                                                    left: 8,
-                                                    right: 8,
+                                                    left: 12,
+                                                    right: 12,
                                                     top: 0,
                                                     bottom: 0,
                                                 })
@@ -1217,12 +1328,36 @@ impl App {
                                                         .show(
                                                             ui,
                                                             |ui| {
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(name),
-                                                                    )
-                                                                    .truncate()
-                                                                    .selectable(false),
+                                                                ui.with_layout(
+                                                                    egui::Layout::left_to_right(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .x = 8.0;
+                                                                        let (icon_rect, _) =
+                                                                            ui.allocate_exact_size(
+                                                                                egui::vec2(
+                                                                                    36.0, 36.0,
+                                                                                ),
+                                                                                egui::Sense::hover(),
+                                                                            );
+                                                                        paint_icon(
+                                                                            ui.painter(),
+                                                                            Icon::Folder,
+                                                                            icon_rect,
+                                                                            ui.visuals()
+                                                                                .weak_text_color(),
+                                                                        );
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(name),
+                                                                            )
+                                                                            .truncate()
+                                                                            .selectable(false),
+                                                                        );
+                                                                    },
                                                                 );
                                                             },
                                                             |ui| {
@@ -1233,21 +1368,45 @@ impl App {
                                                                     "Más acciones",
                                                                     false,
                                                                 );
+                                                                let popup_id =
+                                                                    egui::Popup::default_response_id(
+                                                                        &response,
+                                                                    );
+                                                                if !egui::Popup::is_id_open(
+                                                                    ui.ctx(),
+                                                                    popup_id,
+                                                                ) {
+                                                                    fade_in(
+                                                                        ui.ctx(),
+                                                                        popup_id,
+                                                                        false,
+                                                                        self.motion_fast(),
+                                                                    );
+                                                                }
                                                                 egui::Popup::menu(&response).show(
-                                                                    |ui| match notebook_menu(ui) {
-                                                                        Some(
-                                                                            NotebookAction::Rename,
-                                                                        ) => {
-                                                                            rename_notebook =
-                                                                                Some(name.clone())
+                                                                    |ui| {
+                                                                        let fade = fade_in(
+                                                                            ui.ctx(),
+                                                                            popup_id,
+                                                                            true,
+                                                                            self.motion_fast(),
+                                                                        );
+                                                                        ui.set_opacity(fade);
+                                                                        match notebook_menu(ui) {
+                                                                            Some(
+                                                                                NotebookAction::Rename,
+                                                                            ) => {
+                                                                                rename_notebook =
+                                                                                    Some(name.clone())
+                                                                            }
+                                                                            Some(
+                                                                                NotebookAction::Delete,
+                                                                            ) => {
+                                                                                delete_notebook =
+                                                                                    Some(name.clone())
+                                                                            }
+                                                                            None => {}
                                                                         }
-                                                                        Some(
-                                                                            NotebookAction::Delete,
-                                                                        ) => {
-                                                                            delete_notebook =
-                                                                                Some(name.clone())
-                                                                        }
-                                                                        None => {}
                                                                     },
                                                                 );
                                                                 let notes = match count {
@@ -1267,14 +1426,25 @@ impl App {
                                     )
                                     .response;
 
-                                if row.hovered() || is_active {
+                                let t = hover_amount(
+                                    ui,
+                                    egui::Id::unique(("fila-cuaderno", name.as_str())),
+                                    if row.hovered() || is_active { 1.0 } else { 0.0 },
+                                );
+                                if t > 0.001 {
                                     let fill = if is_active {
                                         style::active_fill(ui.visuals())
                                     } else {
                                         ui.visuals().widgets.hovered.weak_bg_fill
                                     };
-                                    ui.painter()
-                                        .set(bg, egui::Shape::rect_filled(row.rect, 6.0, fill));
+                                    ui.painter().set(
+                                        bg,
+                                        egui::Shape::rect_filled(
+                                            row.rect,
+                                            style::RADIUS_CONTROL,
+                                            fill.gamma_multiply(t),
+                                        ),
+                                    );
                                     if is_active {
                                         let rule = egui::Rect::from_min_size(
                                             egui::pos2(rail_x, row.rect.center().y - 9.0),
@@ -1283,7 +1453,7 @@ impl App {
                                         ui.painter().rect_filled(
                                             rule,
                                             1.0,
-                                            style::accent(ui.visuals()),
+                                            style::accent(ui.visuals()).gamma_multiply(t),
                                         );
                                     }
                                 }
@@ -1302,19 +1472,25 @@ impl App {
                             }
 
                             if visibles == 0 {
-                                ui.add_space(8.0);
-                                if notebooks.is_empty() {
-                                    ui.weak("Todavía no hay cuadernos.");
-                                    ui.add_space(2.0);
-                                    if ui.button("Crear cuaderno").clicked() {
-                                        create_notebook = true;
+                                ui.add_space(style::SPACE_SM);
+                                ui.vertical_centered(|ui| {
+                                    if notebooks.is_empty() {
+                                        empty_icon(ui, Icon::Folder, 30.0);
+                                        ui.add_space(6.0);
+                                        ui.weak("Todavía no hay cuadernos.");
+                                        ui.add_space(4.0);
+                                        if ui.button("Crear cuaderno").clicked() {
+                                            create_notebook = true;
+                                        }
+                                    } else {
+                                        empty_icon(ui, Icon::Search, 30.0);
+                                        ui.add_space(6.0);
+                                        ui.weak(format!(
+                                            "Sin resultados para «{}».",
+                                            self.search.trim()
+                                        ));
                                     }
-                                } else {
-                                    ui.weak(format!(
-                                        "Sin resultados para «{}».",
-                                        self.search.trim()
-                                    ));
-                                }
+                                });
                             }
                         });
                     return;
@@ -1393,8 +1569,8 @@ impl App {
                                         ui.add_space(4.0);
                                         egui::Frame::NONE
                                             .inner_margin(egui::Margin {
-                                                left: 8,
-                                                right: 8,
+                                                left: 12,
+                                                right: 12,
                                                 top: 0,
                                                 bottom: 0,
                                             })
@@ -1402,31 +1578,58 @@ impl App {
                                                 egui::Sides::new().shrink_left().show(
                                                     ui,
                                                     |ui| {
-                                                        ui.vertical(|ui| {
-                                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                                            let color = ui.visuals().text_color();
-                                                            ui.add(
-                                                                egui::Label::new(title_job(
-                                                                    &note.title,
-                                                                    color,
-                                                                    13.5,
-                                                                    dirty.then(|| {
-                                                                        style::accent(ui.visuals())
-                                                                    }),
-                                                                ))
-                                                                .truncate()
-                                                                .selectable(false),
-                                                            );
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&snippet)
-                                                                        .small()
-                                                                        .weak(),
-                                                                )
-                                                                .truncate()
-                                                                .selectable(false),
-                                                            );
-                                                        });
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut()
+                                                                    .item_spacing
+                                                                    .x = 8.0;
+                                                                let (icon_rect, _) = ui
+                                                                    .allocate_exact_size(
+                                                                    egui::vec2(36.0, 36.0),
+                                                                    egui::Sense::hover(),
+                                                                );
+                                                                paint_icon(
+                                                                    ui.painter(),
+                                                                    Icon::Note,
+                                                                    icon_rect,
+                                                                    ui.visuals()
+                                                                        .weak_text_color(),
+                                                                );
+                                                                ui.vertical(|ui| {
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .y = 2.0;
+                                                                    let color =
+                                                                        ui.visuals().text_color();
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            title_job(
+                                                                                &note.title,
+                                                                                color,
+                                                                                13.5,
+                                                                                dirty.then(|| {
+                                                                                    style::accent(ui.visuals())
+                                                                                }),
+                                                                            ),
+                                                                        )
+                                                                        .truncate()
+                                                                        .selectable(false),
+                                                                    );
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(&snippet)
+                                                                                .small()
+                                                                                .weak(),
+                                                                        )
+                                                                        .truncate()
+                                                                        .selectable(false),
+                                                                    );
+                                                                });
+                                                            },
+                                                        );
                                                     },
                                                     |ui| {
                                                         let response = icon_button(
@@ -1457,7 +1660,26 @@ impl App {
                                                                 ui.visuals().strong_text_color(),
                                                             );
                                                         }
+                                                        let popup_id = egui::Popup::default_response_id(&response);
+                                                        if !egui::Popup::is_id_open(
+                                                            ui.ctx(),
+                                                            popup_id,
+                                                        ) {
+                                                            fade_in(
+                                                                ui.ctx(),
+                                                                popup_id,
+                                                                false,
+                                                                self.motion_fast(),
+                                                            );
+                                                        }
                                                         egui::Popup::menu(&response).show(|ui| {
+                                                            let fade = fade_in(
+                                                                ui.ctx(),
+                                                                popup_id,
+                                                                true,
+                                                                self.motion_fast(),
+                                                            );
+                                                            ui.set_opacity(fade);
                                                             match note_menu(
                                                                 ui,
                                                                 &note_notebook,
@@ -1510,14 +1732,25 @@ impl App {
                             if row.hovered() {
                                 hovered = Some(id);
                             }
-                            if row.hovered() || is_active {
+                            let t = hover_amount(
+                                ui,
+                                egui::Id::unique(("fila-nota", id)),
+                                if row.hovered() || is_active { 1.0 } else { 0.0 },
+                            );
+                            if t > 0.001 {
                                 let fill = if is_active {
                                     style::active_fill(ui.visuals())
                                 } else {
                                     ui.visuals().widgets.hovered.weak_bg_fill
                                 };
-                                ui.painter()
-                                    .set(bg, egui::Shape::rect_filled(row.rect, 6.0, fill));
+                                ui.painter().set(
+                                    bg,
+                                    egui::Shape::rect_filled(
+                                        row.rect,
+                                        style::RADIUS_CONTROL,
+                                        fill.gamma_multiply(t),
+                                    ),
+                                );
                                 if is_active {
                                     let rule = egui::Rect::from_min_size(
                                         egui::pos2(rail_x, row.rect.center().y - 9.0),
@@ -1526,7 +1759,7 @@ impl App {
                                     ui.painter().rect_filled(
                                         rule,
                                         1.0,
-                                        style::accent(ui.visuals()),
+                                        style::accent(ui.visuals()).gamma_multiply(t),
                                     );
                                 }
                             }
@@ -1547,11 +1780,13 @@ impl App {
                         }
 
                         if visibles == 0 {
-                            ui.add_space(8.0);
+                            ui.add_space(style::SPACE_SM);
                             match notebook.as_deref() {
                                 None => {
+                                    empty_icon(ui, Icon::Folder, 30.0);
+                                    ui.add_space(6.0);
                                     ui.weak("Todavía no hay cuadernos.");
-                                    ui.add_space(2.0);
+                                    ui.add_space(4.0);
                                     if ui.button("Crear cuaderno").clicked() {
                                         create_notebook = true;
                                     }
@@ -1560,11 +1795,15 @@ impl App {
                                     if self.workspace.notebook_len(name) == 0
                                         && self.search.is_empty() =>
                                 {
+                                    empty_icon(ui, Icon::Note, 30.0);
+                                    ui.add_space(6.0);
                                     ui.weak("Todavía no hay notas.");
-                                    ui.add_space(2.0);
+                                    ui.add_space(4.0);
                                     ui.weak(egui::RichText::new("Ctrl+N crea la primera").small());
                                 }
                                 Some(_) => {
+                                    empty_icon(ui, Icon::Search, 30.0);
+                                    ui.add_space(6.0);
                                     ui.weak(format!(
                                         "Sin resultados para «{}».",
                                         self.search.trim()
@@ -1623,16 +1862,20 @@ impl App {
     }
 
     fn editor_panel(&mut self, ui: &mut egui::Ui) {
+        let opacity = self.view_opacity(ui.ctx());
         egui::CentralPanel::default().show(ui, |ui| {
             self.tabs_bar(ui);
             ui.separator();
+            ui.set_opacity(opacity);
 
             let Some(id) = self.workspace.active() else {
                 ui.allocate_ui_with_layout(
                     ui.available_size(),
                     egui::Layout::top_down(egui::Align::Center),
                     |ui| {
-                        ui.add_space(ui.available_height() * 0.38);
+                        ui.add_space(ui.available_height() * 0.36);
+                        empty_icon(ui, Icon::Note, 34.0);
+                        ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new("Ninguna nota abierta")
                                 .size(15.0)
@@ -1794,8 +2037,9 @@ impl App {
             egui::Frame::new()
                 .fill(ui.visuals().window_fill)
                 .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(4, 3))
+                .corner_radius(style::RADIUS_SURFACE)
+                .shadow(ui.visuals().popup_shadow)
+                .inner_margin(egui::Margin::symmetric(6, 4))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(FORMAT_GAP, FORMAT_GAP);
                     ui.horizontal_wrapped(|ui| {
@@ -1806,19 +2050,23 @@ impl App {
                             "Encabezados (H1–H6)",
                             marks.heading.is_some(),
                         );
-                        egui::Popup::menu(&heading)
-                            .id(egui::Id::unique("menu-encabezados"))
-                            .show(|ui| {
-                                ui.set_min_width(190.0);
-                                for level in Heading::ALL {
-                                    let size = 15.0 + (6 - level.level()) as f32 * 1.4;
-                                    let label = format!("{} {}", level.mark(), level.label());
-                                    if ui.button(egui::RichText::new(label).size(size)).clicked() {
-                                        action = Some(FormatAction::Heading(level));
-                                        ui.close();
-                                    }
+                        let menu_id = egui::Id::unique("menu-encabezados");
+                        if !egui::Popup::is_id_open(ui.ctx(), menu_id) {
+                            fade_in(ui.ctx(), menu_id, false, self.motion_fast());
+                        }
+                        egui::Popup::menu(&heading).id(menu_id).show(|ui| {
+                            let fade = fade_in(ui.ctx(), menu_id, true, self.motion_fast());
+                            ui.set_opacity(fade);
+                            ui.set_min_width(210.0);
+                            for level in Heading::ALL {
+                                let size = 15.0 + (6 - level.level()) as f32 * 1.4;
+                                let label = format!("{} {}", level.mark(), level.label());
+                                if ui.button(egui::RichText::new(label).size(size)).clicked() {
+                                    action = Some(FormatAction::Heading(level));
+                                    ui.close();
                                 }
-                            });
+                            }
+                        });
 
                         let mut inline_button =
                             |ui: &mut egui::Ui,
@@ -2188,9 +2436,9 @@ impl App {
     /// Botones flotantes arriba a la derecha del panel del editor.
     fn mode_buttons(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let size = 28.0;
-        let gap = 4.0;
-        let margin = 16.0;
-        let y = rect.top() + 6.0;
+        let gap = 6.0;
+        let margin = 20.0;
+        let y = rect.top() + 8.0;
         let preview_x = rect.right() - margin - size;
         let split_x = preview_x - gap - size;
         let percent = (self.editor_zoom * 100.0).round() as i32;
@@ -2252,11 +2500,12 @@ impl App {
         });
 
         if let Some(mode) = clicked {
-            self.mode = if self.mode == mode {
+            let next = if self.mode == mode {
                 ViewMode::Editor
             } else {
                 mode
             };
+            self.change_mode(next);
         }
         if zoom_delta != 0.0 {
             self.set_editor_zoom(self.editor_zoom + zoom_delta);
@@ -2302,13 +2551,81 @@ impl App {
         self.editor_zoom = rounded.clamp(ZOOM_MIN, ZOOM_MAX);
     }
 
+    /// Cambia el modo arrancando el fundido del panel.
+    fn change_mode(&mut self, mode: ViewMode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        if !self.reduced_motion {
+            self.view_fade = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Opacidad del panel central durante el cambio de vista.
+    fn view_opacity(&mut self, ctx: &egui::Context) -> f32 {
+        let Some(start) = self.view_fade else {
+            return 1.0;
+        };
+        let t = start.elapsed().as_secs_f32() / style::MOTION_VIEW;
+        if t >= 1.0 {
+            self.view_fade = None;
+            return 1.0;
+        }
+        ctx.request_repaint();
+        ease_out(t)
+    }
+
+    fn motion_fast(&self) -> f32 {
+        if self.reduced_motion {
+            0.0
+        } else {
+            style::MOTION_FAST
+        }
+    }
+
+    fn modal_opacity(&self, ctx: &egui::Context) -> f32 {
+        if self.reduced_motion {
+            return 1.0;
+        }
+        let Some(start) = self.modal_fade else {
+            return 1.0;
+        };
+        let t = start.elapsed().as_secs_f32() / style::MOTION_FAST;
+        if t >= 1.0 {
+            return 1.0;
+        }
+        ctx.request_repaint();
+        ease_out(t)
+    }
+
+    /// Veladura del tema saliente, por encima del contenido y debajo de modales.
+    fn paint_theme_fade(&mut self, ui: &egui::Ui) {
+        let Some((color, start)) = self.theme_fade else {
+            return;
+        };
+        let t = start.elapsed().as_secs_f32() / style::MOTION_THEME;
+        if t >= 1.0 {
+            self.theme_fade = None;
+            return;
+        }
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0, color.gamma_multiply(1.0 - ease_out(t)));
+        ui.ctx().request_repaint();
+    }
+
     fn delete_modal(&mut self, ctx: &egui::Context) {
         let Some(confirm) = self.confirm.clone() else {
             return;
         };
         let mut action = None;
+        let opacity = self.modal_opacity(ctx);
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(18));
 
-        let response = egui::Modal::new(egui::Id::unique("confirmar-eliminar")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("confirmar-eliminar"))
+            .frame(frame)
+            .show(ctx, |ui| {
+            ui.set_opacity(opacity);
             ui.set_max_width(380.0);
             match &confirm {
                 Confirm::Note(id) => {
@@ -2317,7 +2634,9 @@ impl App {
                         return;
                     };
                     let dirty = self.workspace.is_dirty(*id);
-                    ui.heading("Mover a la papelera");
+                    if modal_title(ui, Icon::Trash, "Mover a la papelera", true) {
+                        action = Some(ConfirmAction::Cancel);
+                    }
                     if dirty {
                         ui.label(format!(
                             "«{}» tiene cambios sin guardar. Se moverá a la papelera.",
@@ -2351,7 +2670,9 @@ impl App {
                         .into_iter()
                         .filter(|&id| self.workspace.is_dirty(id))
                         .count();
-                    ui.heading("Eliminar cuaderno");
+                    if modal_title(ui, Icon::Trash, "Eliminar cuaderno", true) {
+                        action = Some(ConfirmAction::Cancel);
+                    }
                     ui.label(match count {
                         0 => format!(
                             "Se moverá el cuaderno «{name}» a la papelera. No tiene notas."
@@ -2442,47 +2763,56 @@ impl App {
         let error = self.prompt_error.clone();
         let creating = matches!(prompt, Prompt::CreateNotebook);
 
-        let response = egui::Modal::new(egui::Id::unique("cuaderno-nombre")).show(ctx, |ui| {
-            ui.set_max_width(380.0);
-            ui.heading(if creating {
-                "Nuevo cuaderno"
-            } else {
-                "Renombrar cuaderno"
-            });
-            ui.label("Nombre del cuaderno:");
-            let text = ui.add(
-                egui::TextEdit::singleline(&mut self.prompt_text)
-                    .hint_text("por ejemplo, personal")
-                    .desired_width(f32::INFINITY),
-            );
-            if self.prompt_focus {
-                text.request_focus();
-                if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), text.id) {
-                    let end = egui::text::CCursor::new(self.prompt_text.chars().count());
-                    state
-                        .cursor
-                        .set_char_range(Some(egui::text_selection::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            end,
-                        )));
-                    state.store(ui.ctx(), text.id);
-                }
-                self.prompt_focus = false;
-            }
-            if let Some(error) = error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if accent_button(ui, if creating { "Crear" } else { "Guardar" }).clicked() {
-                    submit = true;
-                }
-                if ui.button("Cancelar").clicked() {
+        let opacity = self.modal_opacity(ctx);
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(18));
+        let (title, icon) = if creating {
+            ("Nuevo cuaderno", Icon::Notebook)
+        } else {
+            ("Renombrar cuaderno", Icon::Pencil)
+        };
+        let response = egui::Modal::new(egui::Id::unique("cuaderno-nombre"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                ui.set_max_width(380.0);
+                if modal_title(ui, icon, title, true) {
                     cancel = true;
                 }
+                ui.label("Nombre del cuaderno:");
+                let text = ui.add(
+                    egui::TextEdit::singleline(&mut self.prompt_text)
+                        .hint_text("por ejemplo, personal")
+                        .desired_width(f32::INFINITY),
+                );
+                if self.prompt_focus {
+                    text.request_focus();
+                    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), text.id)
+                    {
+                        let end = egui::text::CCursor::new(self.prompt_text.chars().count());
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text_selection::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                end,
+                            )));
+                        state.store(ui.ctx(), text.id);
+                    }
+                    self.prompt_focus = false;
+                }
+                if let Some(error) = error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if accent_button(ui, if creating { "Crear" } else { "Guardar" }).clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        cancel = true;
+                    }
+                });
+                submit = submit || ui.input(|input| input.key_pressed(egui::Key::Enter));
             });
-            submit = submit || ui.input(|input| input.key_pressed(egui::Key::Enter));
-        });
 
         if cancel || (response.should_close() && !submit) {
             self.prompt = None;
@@ -2536,23 +2866,30 @@ impl App {
         let title = note.title.clone();
         let mut choice = None;
 
-        let response = egui::Modal::new(egui::Id::unique("cambios-sin-guardar")).show(ctx, |ui| {
-            ui.set_max_width(380.0);
-            ui.heading("Cambios sin guardar");
-            ui.label(format!("«{title}» tiene cambios sin guardar."));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if accent_button(ui, "Guardar").clicked() {
-                    choice = Some(Choice::Save);
-                }
-                if ui.button("Descartar").clicked() {
-                    choice = Some(Choice::Discard);
-                }
-                if ui.button("Cancelar").clicked() {
+        let opacity = self.modal_opacity(ctx);
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(18));
+        let response = egui::Modal::new(egui::Id::unique("cambios-sin-guardar"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                ui.set_max_width(380.0);
+                if modal_title(ui, Icon::Warning, "Cambios sin guardar", true) {
                     choice = Some(Choice::Cancel);
                 }
+                ui.label(format!("«{title}» tiene cambios sin guardar."));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if accent_button(ui, "Guardar").clicked() {
+                        choice = Some(Choice::Save);
+                    }
+                    if ui.button("Descartar").clicked() {
+                        choice = Some(Choice::Discard);
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                });
             });
-        });
 
         if choice.is_none() && response.should_close() {
             choice = Some(Choice::Cancel);
@@ -2583,15 +2920,22 @@ impl App {
             return;
         };
         let mut close = false;
-        let response = egui::Modal::new(egui::Id::unique("error")).show(ctx, |ui| {
-            ui.set_max_width(380.0);
-            ui.heading(&dialog.heading);
-            ui.label(&dialog.detail);
-            ui.add_space(8.0);
-            if accent_button(ui, "Cerrar").clicked() {
-                close = true;
-            }
-        });
+        let opacity = self.modal_opacity(ctx);
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(18));
+        let response = egui::Modal::new(egui::Id::unique("error"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                ui.set_max_width(380.0);
+                if modal_title(ui, Icon::Warning, &dialog.heading, true) {
+                    close = true;
+                }
+                ui.label(&dialog.detail);
+                ui.add_space(8.0);
+                if accent_button(ui, "Cerrar").clicked() {
+                    close = true;
+                }
+            });
         if close || response.should_close() {
             self.error = None;
         }
@@ -2609,58 +2953,67 @@ impl App {
         let mut action = None;
         let mut close = false;
 
-        let response = egui::Modal::new(egui::Id::unique("actualizaciones")).show(ctx, |ui| {
-            ui.set_max_width(380.0);
-            ui.heading("Actualizaciones");
-            match &view {
-                UpdateView::Idle => {}
-                UpdateView::Checking => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Buscando actualizaciones…");
-                    });
-                }
-                UpdateView::UpToDate => {
-                    ui.label(format!("Ya tenés la última versión (v{current})."));
-                }
-                UpdateView::Available(tag) => {
-                    ui.label(format!(
-                        "Hay una versión nueva: {tag}. Tenés la v{current}."
-                    ));
-                }
-                UpdateView::Installing => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Instalando actualización…");
-                    });
-                }
-                UpdateView::Installed(tag) => {
-                    ui.label(format!("Actualizado a {tag}."));
-                }
-                UpdateView::Failed(err) => {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                }
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let primary = match &view {
-                    UpdateView::Available(_) => Some(("Actualizar", UpdateAction::Install)),
-                    UpdateView::Installed(_) => Some(("Reiniciar ahora", UpdateAction::Restart)),
-                    _ => None,
-                };
-                if let Some((label, choice)) = primary
-                    && accent_button(ui, label).clicked()
-                {
-                    action = Some(choice);
-                }
-                if matches!(view, UpdateView::Failed(_)) && ui.button("Reintentar").clicked() {
-                    action = Some(UpdateAction::Check);
-                }
-                if !busy && ui.button("Cerrar").clicked() {
+        let opacity = self.modal_opacity(ctx);
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(18));
+        let response = egui::Modal::new(egui::Id::unique("actualizaciones"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                ui.set_max_width(380.0);
+                if modal_title(ui, Icon::Refresh, "Actualizaciones", !busy) {
                     close = true;
                 }
+                match &view {
+                    UpdateView::Idle => {}
+                    UpdateView::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Buscando actualizaciones…");
+                        });
+                    }
+                    UpdateView::UpToDate => {
+                        ui.label(format!("Ya tenés la última versión (v{current})."));
+                    }
+                    UpdateView::Available(tag) => {
+                        ui.label(format!(
+                            "Hay una versión nueva: {tag}. Tenés la v{current}."
+                        ));
+                    }
+                    UpdateView::Installing => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Instalando actualización…");
+                        });
+                    }
+                    UpdateView::Installed(tag) => {
+                        ui.label(format!("Actualizado a {tag}."));
+                    }
+                    UpdateView::Failed(err) => {
+                        ui.colored_label(ui.visuals().error_fg_color, err);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let primary = match &view {
+                        UpdateView::Available(_) => Some(("Actualizar", UpdateAction::Install)),
+                        UpdateView::Installed(_) => {
+                            Some(("Reiniciar ahora", UpdateAction::Restart))
+                        }
+                        _ => None,
+                    };
+                    if let Some((label, choice)) = primary
+                        && accent_button(ui, label).clicked()
+                    {
+                        action = Some(choice);
+                    }
+                    if matches!(view, UpdateView::Failed(_)) && ui.button("Reintentar").clicked() {
+                        action = Some(UpdateAction::Check);
+                    }
+                    if !busy && ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
             });
-        });
 
         // Se consulta siempre para consumir Esc; mientras trabaja, no cierra.
         if response.should_close() && !busy {
@@ -2687,11 +3040,16 @@ impl App {
         let ctx = ui.ctx().clone();
 
         if self.applied_theme != Some(self.theme) {
-            style::install(&ctx);
+            let previous = self.applied_theme.is_some();
+            let old_canvas = style::canvas_color(ctx.global_style().visuals.dark_mode);
+            style::install(&ctx, self.reduced_motion);
             ctx.set_theme(self.theme.preference());
             // El Ui raíz ya se creó con el estilo anterior; este frame también lo usa.
             *ui.style_mut() = (*ctx.global_style()).clone();
             self.applied_theme = Some(self.theme);
+            if previous && !self.reduced_motion {
+                self.theme_fade = Some((old_canvas, std::time::Instant::now()));
+            }
         }
         if let Some(maximized) = ctx.input(|input| input.viewport().maximized) {
             self.maximized = maximized;
@@ -2716,6 +3074,21 @@ impl App {
         self.notes_panel(ui);
         self.editor_panel(ui);
         self.paint_hairlines(ui);
+
+        let any_modal = self.confirm.is_some()
+            || self.prompt.is_some()
+            || self.error.is_some()
+            || self.update_modal
+            || self.closing.is_asking();
+        if any_modal && !self.modal_was_open && !self.reduced_motion {
+            self.modal_fade = Some(std::time::Instant::now());
+        }
+        if !any_modal {
+            self.modal_fade = None;
+        }
+        self.modal_was_open = any_modal;
+
+        self.paint_theme_fade(ui);
         self.delete_modal(&ctx);
         self.notebook_prompt(&ctx);
         self.unsaved_modal(&ctx);
@@ -2778,6 +3151,25 @@ impl eframe::App for App {
         };
         eframe::set_value(storage, STORAGE_KEY, &persisted);
     }
+}
+
+/// Fila de título de un modal: ícono, encabezado y «×» opcional.
+/// Devuelve si se pidió cerrar.
+fn modal_title(ui: &mut egui::Ui, icon: Icon, title: &str, closable: bool) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+        paint_icon(ui.painter(), icon, rect, ui.visuals().weak_text_color());
+        ui.heading(title);
+        if closable {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::Close, 24.0, "Cerrar", false).clicked() {
+                    close = true;
+                }
+            });
+        }
+    });
+    close
 }
 
 /// Copia una imagen a `assets/` dentro de la nota y devuelve el enlace
