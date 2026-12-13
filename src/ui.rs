@@ -142,6 +142,20 @@ pub(crate) enum Icon {
     Split,
     Preview,
     Minus,
+    Heading,
+    Bold,
+    Italic,
+    Strikethrough,
+    InlineCode,
+    CodeBlock,
+    BulletList,
+    NumberedList,
+    TaskList,
+    Quote,
+    Link,
+    Image,
+    Table,
+    Rule,
 }
 
 /// Botón cuadrado con ícono dibujado (la fuente por defecto no tiene estos glifos).
@@ -232,6 +246,23 @@ pub(crate) fn nav_button(ui: &mut egui::Ui, icon: Icon, text: &str, label: &str)
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     response.on_hover_text(label)
+}
+
+/// Letra suelta centrada, para los íconos de B, H y S.
+fn text_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    color: egui::Color32,
+    text: &str,
+) {
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(size * 0.62),
+        color,
+    );
 }
 
 pub(crate) fn paint_icon(
@@ -386,6 +417,271 @@ pub(crate) fn paint_icon(
                 ],
                 stroke,
             );
+        }
+        Icon::Heading => {
+            text_icon(painter, center, s, color, "H");
+        }
+        Icon::Bold => {
+            text_icon(painter, center, s, color, "B");
+        }
+        Icon::Italic => {
+            // Una «I» inclinada: dos remates y el trazo diagonal.
+            let top = center.y - s * 0.2;
+            let bottom = center.y + s * 0.2;
+            let shift = s * 0.09;
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - s * 0.15 + shift, top),
+                    egui::pos2(center.x + s * 0.16 + shift, top),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - s * 0.16 - shift, bottom),
+                    egui::pos2(center.x + s * 0.15 - shift, bottom),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x + s * 0.11 + shift, top),
+                    egui::pos2(center.x - s * 0.11 - shift, bottom),
+                ],
+                stroke,
+            );
+        }
+        Icon::Strikethrough => {
+            text_icon(painter, center, s, color, "S");
+            painter.line_segment(
+                [
+                    center + egui::vec2(-s * 0.22, 0.0),
+                    center + egui::vec2(s * 0.22, 0.0),
+                ],
+                stroke,
+            );
+        }
+        Icon::InlineCode => {
+            let r = s * 0.12;
+            painter.line_segment(
+                [
+                    center + egui::vec2(-r, -s * 0.15),
+                    center + egui::vec2(-r * 2.0, 0.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(-r * 2.0, 0.0),
+                    center + egui::vec2(-r, s * 0.15),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(r, -s * 0.15),
+                    center + egui::vec2(r * 2.0, 0.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(r * 2.0, 0.0),
+                    center + egui::vec2(r, s * 0.15),
+                ],
+                stroke,
+            );
+        }
+        Icon::CodeBlock => {
+            let body = egui::Rect::from_center_size(center, egui::vec2(s * 0.44, s * 0.36));
+            painter.rect_stroke(body, 2, stroke, egui::StrokeKind::Inside);
+            let r = s * 0.07;
+            painter.line_segment(
+                [
+                    center + egui::vec2(-r, -s * 0.08),
+                    center + egui::vec2(-r * 1.8, 0.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(-r * 1.8, 0.0),
+                    center + egui::vec2(-r, s * 0.08),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(r, -s * 0.08),
+                    center + egui::vec2(r * 1.8, 0.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(r * 1.8, 0.0),
+                    center + egui::vec2(r, s * 0.08),
+                ],
+                stroke,
+            );
+        }
+        Icon::BulletList => {
+            for i in -1..=1 {
+                let y = center.y + i as f32 * s * 0.17;
+                painter.circle_filled(egui::pos2(center.x - s * 0.18, y), s * 0.045, color);
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - s * 0.07, y),
+                        egui::pos2(center.x + s * 0.22, y),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::NumberedList => {
+            for i in -1..=1 {
+                let y = center.y + i as f32 * s * 0.17;
+                // El «1.» dibujado como trazo corto vertical y punto.
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - s * 0.19, y - s * 0.05),
+                        egui::pos2(center.x - s * 0.19, y + s * 0.05),
+                    ],
+                    stroke,
+                );
+                painter.circle_filled(
+                    egui::pos2(center.x - s * 0.12, y + s * 0.05),
+                    s * 0.02,
+                    color,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - s * 0.05, y),
+                        egui::pos2(center.x + s * 0.22, y),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::TaskList => {
+            let box_rect = egui::Rect::from_center_size(
+                egui::pos2(center.x - s * 0.16, center.y - s * 0.17),
+                egui::vec2(s * 0.17, s * 0.17),
+            );
+            painter.rect_stroke(box_rect, 1, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(box_rect.left() + s * 0.03, box_rect.center().y),
+                    egui::pos2(box_rect.center().x, box_rect.bottom() - s * 0.03),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(box_rect.center().x, box_rect.bottom() - s * 0.03),
+                    egui::pos2(box_rect.right() - s * 0.02, box_rect.top() + s * 0.03),
+                ],
+                stroke,
+            );
+            for i in [0, 1] {
+                let y = center.y + i as f32 * s * 0.17;
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x + s * 0.02, y),
+                        egui::pos2(center.x + s * 0.22, y),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Quote => {
+            for x in [-0.2, -0.1] {
+                painter.line_segment(
+                    [
+                        center + egui::vec2(s * x, -s * 0.16),
+                        center + egui::vec2(s * x, s * 0.16),
+                    ],
+                    stroke,
+                );
+            }
+            for i in [-1, 0, 1] {
+                let y = center.y + i as f32 * s * 0.13;
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - s * 0.01, y),
+                        egui::pos2(center.x + s * 0.22, y),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Link => {
+            let left = egui::Rect::from_center_size(
+                center + egui::vec2(-s * 0.09, 0.0),
+                egui::vec2(s * 0.24, s * 0.16),
+            );
+            let right = egui::Rect::from_center_size(
+                center + egui::vec2(s * 0.09, 0.0),
+                egui::vec2(s * 0.24, s * 0.16),
+            );
+            painter.rect_stroke(left, 4, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(right, 4, stroke, egui::StrokeKind::Inside);
+        }
+        Icon::Image => {
+            let body = egui::Rect::from_center_size(center, egui::vec2(s * 0.46, s * 0.36));
+            painter.rect_stroke(body, 2, stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(
+                egui::pos2(body.right() - s * 0.1, body.top() + s * 0.09),
+                s * 0.035,
+                color,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(body.left() + s * 0.04, body.bottom() - s * 0.04),
+                    egui::pos2(body.center().x, body.center().y),
+                    egui::pos2(body.right() - s * 0.05, body.bottom() - s * 0.04),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Table => {
+            let body = egui::Rect::from_center_size(center, egui::vec2(s * 0.46, s * 0.36));
+            painter.rect_stroke(body, 1, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(body.left(), body.top() + body.height() * 0.33),
+                    egui::pos2(body.right(), body.top() + body.height() * 0.33),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(body.left(), body.top() + body.height() * 0.66),
+                    egui::pos2(body.right(), body.top() + body.height() * 0.66),
+                ],
+                stroke,
+            );
+            for x in [0.33, 0.66] {
+                painter.line_segment(
+                    [
+                        egui::pos2(body.left() + body.width() * x, body.top()),
+                        egui::pos2(body.left() + body.width() * x, body.bottom()),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Rule => {
+            painter.line_segment(
+                [
+                    center + egui::vec2(-s * 0.22, 0.0),
+                    center + egui::vec2(s * 0.22, 0.0),
+                ],
+                stroke,
+            );
+            for dx in [-0.12, 0.0, 0.12] {
+                painter.circle_filled(center + egui::vec2(s * dx, -s * 0.14), s * 0.028, color);
+            }
         }
         Icon::Preview => {
             let half_w = s * 0.24;

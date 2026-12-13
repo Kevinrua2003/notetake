@@ -48,6 +48,7 @@ en el margen izquierdo; en el modal, «Guardar» es la acción primaria.
 | `Ctrl+S` | Guardar el cuerpo de la nota abierta |
 | `Ctrl+F` | Foco al buscador del cuaderno elegido |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copiar, cortar y pegar texto |
+| `Ctrl+B` / `Ctrl+I` | Negrita y cursiva sobre la selección o el cursor |
 | `Esc` | Cancela el renombre inline; si no hay, limpia la búsqueda; si no, vuelve al editor |
 | `Ctrl+W` | Cerrar el tab actual |
 | `Ctrl+Shift+P` | Alterna la vista previa de markdown |
@@ -81,6 +82,23 @@ editor, igual que `Esc`. El modo y el ancho del divisor se recuerdan al reinicia
 Los botones `−` y `+` agrandan o achican el texto del editor entre 70 % y 200 %
 en pasos de 10 %, igual que `Ctrl+rueda` sobre el panel de escritura. El nivel de
 zoom también se recuerda al reiniciar.
+
+Arriba a la izquierda del panel de escritura flota una píldora de formato con
+íconos que insertan markdown sin conocer la sintaxis: encabezados H1–H6 en un
+desplegable, negrita, cursiva, tachado, código en línea y en bloque, cita,
+listas (viñetas, numerada y de tareas), enlace, imagen, tabla y separador
+horizontal. Actúa sobre la selección; sin selección, sobre la línea o el cursor.
+Los prefijos reemplazan los que ya existan y las marcas inline alternan: aplicar
+negrita dos veces la quita, igual que repetir el tipo de lista. La selección se
+mantiene, el foco vuelve al editor y cada acción se deshace con `Ctrl+Z` y deja
+la nota sucia hasta `Ctrl+S`.
+
+El botón de imagen pide un archivo, lo copia a `assets/` dentro de la carpeta de
+la nota (con sufijo `-2`, `-3` ante colisión) y escribe
+`![nombre](assets/archivo.png)`. El de enlace envuelve el texto seleccionado y
+deja la URL seleccionada para escribir encima. La barra solo aparece en el
+editor: en vista dividida queda sobre el panel izquierdo y en vista previa no
+existe.
 
 El preview renderiza CommonMark + GFM (títulos, listas, tablas, tachado, citas,
 código con resaltado y listas de tareas). Los checkboxes de tareas se pueden
@@ -135,7 +153,7 @@ carpeta-por-nota deja lugar para adjuntos más adelante.
 ## Desarrollo
 
 ```bash
-cargo test            # 87: 17 storage + 20 workspace + 6 cierre + 4 widgets + 35 UI + 4 actualizaciones + 1 contraste
+cargo test            # 128: 17 storage + 20 workspace + 6 cierre + 4 widgets + 44 UI + 4 actualizaciones + 1 contraste + 32 formato
 cargo run             # datos reales
 NOTETAKE_DIR=/tmp/notetake-dev cargo run   # sandbox
 ```
@@ -156,6 +174,9 @@ NOTETAKE_DIR=/tmp/notetake-dev cargo run   # sandbox
   (tema, orden y carpetas), vistas de cuadernos y notas, búsqueda, menús
   contextuales, modos editor/dividido/preview y modales (incluidas las
   confirmaciones de borrado).
+- `src/format.rs` — transformaciones de markdown de la barra de formato:
+  encabezados, marcas inline, citas, listas, código, tabla, enlace y separador.
+  Funciones puras sobre el cuerpo y la selección, con tests propios.
 - `src/preview.rs` — markdown: saltos simples, imágenes locales, render con
   `egui_commonmark`, checkboxes de tareas y sincronización de scroll.
 - `src/share.rs` — compartir: zip recursivo de la carpeta de la nota y diálogo de

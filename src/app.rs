@@ -5,6 +5,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::closing::{Action, Closing, Intent};
+use crate::format::{self, Heading, InlineMark, ListKind};
 use crate::preview;
 use crate::share;
 use crate::store;
@@ -27,6 +28,15 @@ const SPLIT_MAX: f32 = 0.65;
 const ZOOM_MIN: f32 = 0.7;
 const ZOOM_MAX: f32 = 2.0;
 const ZOOM_STEP: f32 = 0.1;
+
+/// Medidas de la píldora de formato.
+const FORMAT_BUTTON: f32 = 26.0;
+const FORMAT_GAP: f32 = 2.0;
+const FORMAT_BUTTONS: usize = 14;
+const FORMAT_MARGIN_X: f32 = 16.0;
+const FORMAT_MARGIN_Y: f32 = 6.0;
+/// Espacio reservado a la derecha para `mode_buttons`.
+const MODE_BUTTONS_WIDTH: f32 = 148.0;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Persisted {
@@ -92,6 +102,59 @@ impl Theme {
             Self::Dark => egui::ThemePreference::Dark,
         }
     }
+}
+
+/// Acción de la barra de formato, antes de tocar el cuerpo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormatAction {
+    Heading(Heading),
+    Bold,
+    Italic,
+    Strikethrough,
+    InlineCode,
+    Quote,
+    Bullet,
+    Numbered,
+    Task,
+    CodeBlock,
+    Table,
+    Rule,
+    Link,
+    Image,
+}
+
+/// Última acción de formato, para deshacerla con `Ctrl+Z`.
+struct FormatUndo {
+    id: NoteId,
+    before: String,
+    after: String,
+    selection_before: Option<egui::text_selection::CCursorRange>,
+}
+
+/// Id estable del `TextEdit` del cuerpo.
+fn editor_id() -> egui::Id {
+    egui::Id::unique("cuerpo-editor")
+}
+
+/// Clave donde se guarda la última selección del editor.
+fn format_selection_key() -> egui::Id {
+    editor_id().with("seleccion-formato")
+}
+
+/// Ancho disponible para la píldora, sin pisar los botones de modo.
+fn format_width(panel_width: f32) -> f32 {
+    (panel_width - FORMAT_MARGIN_X - MODE_BUTTONS_WIDTH).max(FORMAT_BUTTON)
+}
+
+fn format_per_row(width: f32) -> usize {
+    let inner = (width - 8.0).max(FORMAT_BUTTON);
+    (((inner + FORMAT_GAP) / (FORMAT_BUTTON + FORMAT_GAP)).floor() as usize).max(1)
+}
+
+/// Alto real de la píldora según cuántas filas ocupe.
+fn format_bar_height(width: f32) -> f32 {
+    let rows = FORMAT_BUTTONS.div_ceil(format_per_row(width));
+    rows as f32 * FORMAT_BUTTON + (rows.saturating_sub(1)) as f32 * FORMAT_GAP + 6.0
 }
 
 #[derive(Clone, Copy)]
@@ -211,6 +274,10 @@ pub struct App {
     editor_zoom: f32,
     /// Resto de rueda acumulado para el zoom por pasos.
     zoom_wheel: f32,
+    /// Acciones de formato deshacibles, de la más vieja a la más nueva.
+    format_undo: Vec<FormatUndo>,
+    /// El próximo frame devuelve el foco al editor.
+    focus_editor: bool,
     preview: preview::State,
     last_editor_scroll: preview::Metrics,
     last_preview_scroll: preview::Metrics,
@@ -274,6 +341,8 @@ impl App {
             split_fraction: 0.5,
             editor_zoom: full_zoom(),
             zoom_wheel: 0.0,
+            format_undo: Vec::new(),
+            focus_editor: false,
             preview: preview::State::default(),
             last_editor_scroll: preview::Metrics::default(),
             last_preview_scroll: preview::Metrics::default(),
@@ -441,11 +510,14 @@ impl App {
         let mut exit_preview = false;
         let mut toggle_preview = false;
         let mut toggle_split = false;
+        let mut format_action = None;
+        let mut undo_format = false;
         let has_note = self.workspace.active().is_some();
         let no_modal = self.confirm.is_none()
             && self.prompt.is_none()
             && !self.update_modal
             && self.error.is_none();
+        let editor_focused = ctx.memory(|memory| memory.focused()) == Some(editor_id());
 
         ctx.input_mut(|input| {
             let mode_keys = egui::Modifiers {
@@ -453,6 +525,25 @@ impl App {
                 shift: true,
                 ..Default::default()
             };
+            let format_ok = has_note
+                && self.mode != ViewMode::Preview
+                && no_modal
+                && self.workspace.editing().is_none()
+                && editor_focused;
+            if format_ok {
+                if !self.format_undo.is_empty()
+                    && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)
+                {
+                    undo_format = true;
+                }
+                if !undo_format {
+                    if input.consume_key(egui::Modifiers::COMMAND, egui::Key::B) {
+                        format_action = Some(FormatAction::Bold);
+                    } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::I) {
+                        format_action = Some(FormatAction::Italic);
+                    }
+                }
+            }
             new_note = input.consume_key(egui::Modifiers::COMMAND, egui::Key::N);
             save = input.consume_key(egui::Modifiers::COMMAND, egui::Key::S);
             focus_search = input.consume_key(egui::Modifiers::COMMAND, egui::Key::F);
@@ -468,6 +559,12 @@ impl App {
                 && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         });
 
+        if undo_format {
+            self.undo_format(ctx);
+        }
+        if let (Some(action), Some(id)) = (format_action, self.workspace.active()) {
+            self.apply_format_action(ctx, id, action);
+        }
         if new_note {
             self.new_note();
         }
@@ -1556,6 +1653,7 @@ impl App {
             match self.mode {
                 ViewMode::Editor => {
                     self.editor_view(ui, id, None);
+                    self.formatting_bar(ui, id, content_rect);
                 }
                 ViewMode::Preview => {
                     self.preview_view(ui, id, None, true);
@@ -1576,6 +1674,15 @@ impl App {
         if ui.rect_contains_pointer(ui.max_rect()) {
             self.zoom_from_wheel(ui);
         }
+        // La selección se guarda antes del `TextEdit`: un click en la barra la
+        // colapsa antes de que podamos leerla.
+        if let Some(state) = egui::TextEdit::load_state(ui.ctx(), editor_id())
+            && let Some(range) = state.cursor.char_range()
+        {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(format_selection_key(), range));
+        }
+        let restore_focus = std::mem::take(&mut self.focus_editor);
         let zoom = self.editor_zoom;
         let editor_text = egui::TextStyle::Name("editor".into());
         let editor_font = egui::FontId::new(
@@ -1583,9 +1690,9 @@ impl App {
             egui::FontFamily::Proportional,
         );
 
-        // Aire para los botones flotantes sobre el extremo superior derecho.
-        ui.add_space(28.0);
-        let editor_id = egui::Id::unique("cuerpo-editor");
+        // Aire para la píldora de formato y los botones de modo.
+        ui.add_space(format_bar_height(format_width(ui.available_width())) + FORMAT_MARGIN_Y + 4.0);
+        let editor_id = editor_id();
         let menu_key = editor_id.with("seleccion-menu");
         let mut menu_action = None;
         // egui colapsa la selección al presionar el botón secundario: la
@@ -1627,6 +1734,9 @@ impl App {
                             .text_color(ui.visuals().text_color())
                             .desired_width(ui.available_width()),
                     );
+                    if restore_focus {
+                        body.request_focus();
+                    }
                     // El click secundario colapsa la selección dentro del
                     // TextEdit: la restauramos para que siga resaltada
                     // mientras el menú está abierto.
@@ -1664,6 +1774,285 @@ impl App {
             content: output.content_size.y,
             viewport: output.inner_rect.height(),
         })
+    }
+
+    /// Píldora flotante de formato, arriba a la izquierda del panel de escritura.
+    fn formatting_bar(&mut self, ui: &mut egui::Ui, id: NoteId, rect: egui::Rect) {
+        let Some(body) = self.workspace.note(id).map(|note| note.body.clone()) else {
+            return;
+        };
+        let selection = self.format_selection(ui.ctx());
+        let marks = format::marks(&body, selection);
+        let width = format_width(rect.width());
+        let area = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + FORMAT_MARGIN_X, rect.top() + FORMAT_MARGIN_Y),
+            egui::vec2(width, format_bar_height(width)),
+        );
+        let mut action = None;
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            egui::Frame::new()
+                .fill(ui.visuals().window_fill)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(4, 3))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(FORMAT_GAP, FORMAT_GAP);
+                    ui.horizontal_wrapped(|ui| {
+                        let heading = mode_button(
+                            ui,
+                            Icon::Heading,
+                            FORMAT_BUTTON,
+                            "Encabezados (H1–H6)",
+                            marks.heading.is_some(),
+                        );
+                        egui::Popup::menu(&heading)
+                            .id(egui::Id::unique("menu-encabezados"))
+                            .show(|ui| {
+                                ui.set_min_width(190.0);
+                                for level in Heading::ALL {
+                                    let size = 15.0 + (6 - level.level()) as f32 * 1.4;
+                                    let label = format!("{} {}", level.mark(), level.label());
+                                    if ui.button(egui::RichText::new(label).size(size)).clicked() {
+                                        action = Some(FormatAction::Heading(level));
+                                        ui.close();
+                                    }
+                                }
+                            });
+
+                        let mut inline_button =
+                            |ui: &mut egui::Ui,
+                             icon: Icon,
+                             tooltip: &str,
+                             active: bool,
+                             next: FormatAction| {
+                                if mode_button(ui, icon, FORMAT_BUTTON, tooltip, active).clicked() {
+                                    action = Some(next);
+                                }
+                            };
+
+                        inline_button(
+                            ui,
+                            Icon::Bold,
+                            "Negrita (Ctrl+B)",
+                            marks.bold,
+                            FormatAction::Bold,
+                        );
+                        inline_button(
+                            ui,
+                            Icon::Italic,
+                            "Cursiva (Ctrl+I)",
+                            marks.italic,
+                            FormatAction::Italic,
+                        );
+                        inline_button(
+                            ui,
+                            Icon::Strikethrough,
+                            "Tachado",
+                            marks.strikethrough,
+                            FormatAction::Strikethrough,
+                        );
+                        inline_button(
+                            ui,
+                            Icon::InlineCode,
+                            "Código en línea",
+                            marks.inline_code,
+                            FormatAction::InlineCode,
+                        );
+                        inline_button(ui, Icon::Link, "Enlace", false, FormatAction::Link);
+                        inline_button(ui, Icon::Image, "Imagen", false, FormatAction::Image);
+                        inline_button(ui, Icon::Quote, "Cita", marks.quote, FormatAction::Quote);
+                        inline_button(
+                            ui,
+                            Icon::BulletList,
+                            "Lista con viñetas",
+                            marks.list == Some(ListKind::Bullet),
+                            FormatAction::Bullet,
+                        );
+                        inline_button(
+                            ui,
+                            Icon::NumberedList,
+                            "Lista numerada",
+                            marks.list == Some(ListKind::Numbered),
+                            FormatAction::Numbered,
+                        );
+                        inline_button(
+                            ui,
+                            Icon::TaskList,
+                            "Lista de tareas",
+                            marks.list == Some(ListKind::Task),
+                            FormatAction::Task,
+                        );
+                        inline_button(
+                            ui,
+                            Icon::CodeBlock,
+                            "Bloque de código",
+                            false,
+                            FormatAction::CodeBlock,
+                        );
+                        inline_button(ui, Icon::Table, "Tabla", false, FormatAction::Table);
+                        inline_button(
+                            ui,
+                            Icon::Rule,
+                            "Separador horizontal",
+                            false,
+                            FormatAction::Rule,
+                        );
+                    });
+                });
+        });
+
+        match action {
+            Some(action) => self.apply_format_action(ui.ctx(), id, action),
+            None => {}
+        }
+    }
+
+    fn format_selection(&self, ctx: &egui::Context) -> Option<egui::text_selection::CCursorRange> {
+        ctx.data(|data| data.get_temp::<egui::text_selection::CCursorRange>(format_selection_key()))
+    }
+
+    /// Guarda la selección en el estado del `TextEdit` y en la memoria temporal.
+    fn store_editor_selection(
+        &self,
+        ctx: &egui::Context,
+        selection: egui::text_selection::CCursorRange,
+    ) {
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, editor_id()) {
+            state.cursor.set_char_range(Some(selection));
+            state.store(ctx, editor_id());
+        }
+        ctx.data_mut(|data| data.insert_temp(format_selection_key(), selection));
+    }
+
+    fn apply_format_action(&mut self, ctx: &egui::Context, id: NoteId, action: FormatAction) {
+        if action == FormatAction::Image {
+            self.insert_image(ctx, id);
+            return;
+        }
+        let Some(before) = self.workspace.note(id).map(|note| note.body.clone()) else {
+            return;
+        };
+        let selection = self.format_selection(ctx);
+        let edit = match action {
+            FormatAction::Heading(level) => format::heading(&before, selection, level),
+            FormatAction::Bold => format::inline(&before, selection, InlineMark::Bold),
+            FormatAction::Italic => format::inline(&before, selection, InlineMark::Italic),
+            FormatAction::Strikethrough => {
+                format::inline(&before, selection, InlineMark::Strikethrough)
+            }
+            FormatAction::InlineCode => format::inline_code(&before, selection),
+            FormatAction::Quote => format::quote(&before, selection),
+            FormatAction::Bullet => format::list(&before, selection, ListKind::Bullet),
+            FormatAction::Numbered => format::list(&before, selection, ListKind::Numbered),
+            FormatAction::Task => format::list(&before, selection, ListKind::Task),
+            FormatAction::CodeBlock => format::code_block(&before, selection),
+            FormatAction::Table => format::table(&before, selection),
+            FormatAction::Rule => format::horizontal_rule(&before, selection),
+            FormatAction::Link => format::link(&before, selection),
+            FormatAction::Image => unreachable!(),
+        };
+        self.apply_edit(ctx, id, before, selection, edit);
+    }
+
+    fn apply_edit(
+        &mut self,
+        ctx: &egui::Context,
+        id: NoteId,
+        before: String,
+        selection_before: Option<egui::text_selection::CCursorRange>,
+        edit: format::Edit,
+    ) {
+        if edit.body != before {
+            let after = edit.body.clone();
+            self.workspace.edit(id, |note| {
+                note.body = after.clone();
+                true
+            });
+            self.format_undo.push(FormatUndo {
+                id,
+                before,
+                after,
+                selection_before,
+            });
+            if self.format_undo.len() > 50 {
+                self.format_undo.remove(0);
+            }
+        }
+        if let Some(selection) = edit.selection {
+            self.store_editor_selection(ctx, selection);
+        }
+        self.focus_editor = true;
+        ctx.request_repaint();
+    }
+
+    /// Deshace la última acción de formato sin tocar el undo nativo de egui.
+    fn undo_format(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.format_undo.pop() else {
+            return;
+        };
+        if self.workspace.active() != Some(entry.id) {
+            return;
+        }
+        let restored = self.workspace.edit(entry.id, |note| {
+            if note.body == entry.after {
+                note.body = entry.before.clone();
+                true
+            } else {
+                false
+            }
+        });
+        if !restored {
+            return;
+        }
+        if let Some(selection) = entry.selection_before {
+            self.store_editor_selection(ctx, selection);
+        }
+        self.focus_editor = true;
+        ctx.request_repaint();
+    }
+
+    /// Descarta la pila si el cuerpo cambió por otra vía (tecleo, undo nativo).
+    fn sync_format_undo(&mut self) {
+        let Some(top) = self.format_undo.last() else {
+            return;
+        };
+        let valid = self.workspace.active() == Some(top.id)
+            && self
+                .workspace
+                .note(top.id)
+                .is_some_and(|note| note.body == top.after);
+        if !valid {
+            self.format_undo.clear();
+        }
+    }
+
+    /// Pide una imagen, la copia a `assets/` y escribe el enlace relativo.
+    fn insert_image(&mut self, ctx: &egui::Context, id: NoteId) {
+        let Some(source) = rfd::FileDialog::new()
+            .add_filter("Imágenes", &["png", "jpg", "jpeg", "gif", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(dir) = self.workspace.note(id).map(|note| note.dir.clone()) else {
+            self.fail(
+                "No se pudo agregar la imagen",
+                "La nota ya no está abierta.",
+            );
+            return;
+        };
+        match copy_image_to_assets(&dir, &source) {
+            Ok((relative, alt)) => {
+                let Some(before) = self.workspace.note(id).map(|note| note.body.clone()) else {
+                    return;
+                };
+                let selection = self.format_selection(ctx);
+                let edit = format::image(&before, selection, &relative, &alt);
+                self.apply_edit(ctx, id, before, selection, edit);
+            }
+            Err(err) => self.fail("No se pudo agregar la imagen", err),
+        }
     }
 
     /// Markdown renderizado. `reading` centra la columna de 700 px.
@@ -1761,6 +2150,8 @@ impl App {
             ui.set_clip_rect(left);
             editor_metrics = self.editor_view(ui, id, editor_offset);
         });
+        // En dividido la píldora vive solo sobre el panel de escritura.
+        self.formatting_bar(ui, id, left);
 
         let editor_driver = editor_metrics.is_some_and(|metrics| {
             (metrics.offset - self.last_editor_scroll.offset).abs() > 0.5
@@ -2319,6 +2710,7 @@ impl App {
             None => {}
         }
 
+        self.sync_format_undo();
         self.handle_shortcuts(&ctx);
         self.title_bar(ui);
         self.notes_panel(ui);
@@ -2386,6 +2778,52 @@ impl eframe::App for App {
         };
         eframe::set_value(storage, STORAGE_KEY, &persisted);
     }
+}
+
+/// Copia una imagen a `assets/` dentro de la nota y devuelve el enlace
+/// relativo y el texto alternativo. Ante colisión suma `-2`, `-3`, …
+fn copy_image_to_assets(note_dir: &Path, source: &Path) -> Result<(String, String), String> {
+    let original = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("imagen");
+    let clean = store::sanitize_title(original);
+    let clean = if clean.is_empty() {
+        "imagen".to_owned()
+    } else {
+        clean
+    };
+    let path = Path::new(&clean);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("imagen")
+        .to_owned();
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_owned);
+
+    let assets = note_dir.join("assets");
+    std::fs::create_dir_all(&assets).map_err(|err| err.to_string())?;
+
+    let mut name = clean;
+    let mut counter = 2;
+    while assets.join(&name).exists() {
+        name = match &extension {
+            Some(extension) => format!("{stem}-{counter}.{extension}"),
+            None => format!("{stem}-{counter}"),
+        };
+        counter += 1;
+    }
+
+    std::fs::copy(source, assets.join(&name)).map_err(|err| err.to_string())?;
+    let alt = Path::new(&name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("imagen")
+        .to_owned();
+    Ok((format!("assets/{name}"), alt))
 }
 
 /// Abre una carpeta en el gestor de archivos; `gio` es el respaldo de `xdg-open`.
@@ -2610,9 +3048,13 @@ mod ui_tests {
     }
 
     fn harness(dir: &std::path::Path) -> Harness<'static, App> {
+        harness_sized(dir, 1000.0, 700.0)
+    }
+
+    fn harness_sized(dir: &std::path::Path, width: f32, height: f32) -> Harness<'static, App> {
         let app = App::load(dir.to_path_buf());
         let mut harness = Harness::builder()
-            .with_size(egui::vec2(1000.0, 700.0))
+            .with_size(egui::vec2(width, height))
             .with_accessibility_check(false)
             .build_ui_state(|ui, app: &mut App| app.root_ui(ui), app);
         harness.run();
@@ -3602,5 +4044,190 @@ mod ui_tests {
         modal
             .save(std::env::temp_dir().join("kt-modal.png"))
             .unwrap();
+    }
+
+    /// Abre la única nota y enfoca el editor.
+    fn open_and_focus(h: &mut Harness<'static, App>) {
+        h.get_by_label("nota-a").click();
+        h.run();
+        click(h, Pos2::new(600.0, 300.0));
+    }
+
+    #[test]
+    fn barra_de_formato_aparece_solo_en_el_editor() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno\n")]);
+        let mut h = harness(tmp.path());
+        open_and_focus(&mut h);
+
+        assert!(h.query_by_label("Negrita (Ctrl+B)").is_some());
+
+        h.key_press_modifiers(
+            egui::Modifiers {
+                command: true,
+                shift: true,
+                ..Default::default()
+            },
+            egui::Key::P,
+        );
+        h.run();
+
+        assert!(
+            h.query_by_label("Negrita (Ctrl+B)").is_none(),
+            "en vista previa no hay barra de formato"
+        );
+    }
+
+    #[test]
+    fn en_vista_dividida_la_barra_queda_sobre_el_editor() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno\n")]);
+        let mut h = harness_sized(tmp.path(), 1200.0, 800.0);
+        open_and_focus(&mut h);
+
+        h.get_by_label("Vista dividida (Ctrl+Shift+D)").click();
+        h.run();
+        assert_eq!(h.state().mode, ViewMode::Split);
+
+        let button = h.get_by_label("Negrita (Ctrl+B)").rect();
+        assert!(
+            button.right() < 700.0,
+            "la barra no debería invadir el preview: {button:?}"
+        );
+    }
+
+    #[test]
+    fn encabezados_despliega_los_seis_niveles() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno\n")]);
+        let mut h = harness(tmp.path());
+        open_and_focus(&mut h);
+
+        h.get_by_label("Encabezados (H1–H6)").click();
+        h.run();
+
+        assert!(h.query_by_label("# Encabezado 1").is_some());
+        assert!(h.query_by_label("###### Encabezado 6").is_some());
+    }
+
+    #[test]
+    fn elegir_un_encabezado_modifica_el_texto_seleccionado() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno")]);
+        let mut h = harness(tmp.path());
+        open_and_focus(&mut h);
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get_by_label("Encabezados (H1–H6)").click();
+        h.run();
+        let option = h.get_by_label("## Encabezado 2").rect().center();
+        click(&mut h, option);
+
+        assert_eq!(only_note(h.state()).body, "## uno");
+        assert!(
+            h.state().workspace.is_dirty(only_id(h.state())),
+            "aplicar formato debería marcar la nota sucia"
+        );
+    }
+
+    #[test]
+    fn negrita_de_la_barra_envuelve_la_seleccion() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno")]);
+        let mut h = harness(tmp.path());
+        open_and_focus(&mut h);
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get_by_label("Negrita (Ctrl+B)").click();
+        h.run();
+
+        assert_eq!(only_note(h.state()).body, "**uno**");
+    }
+
+    #[test]
+    fn atajo_ctrl_b_envuelve_la_seleccion() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno")]);
+        let mut h = harness(tmp.path());
+        open_and_focus(&mut h);
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        h.run();
+
+        assert_eq!(only_note(h.state()).body, "**uno**");
+    }
+
+    #[test]
+    fn ctrl_z_deshace_la_ultima_accion_de_formato() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno")]);
+        let mut h = harness(tmp.path());
+        open_and_focus(&mut h);
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get_by_label("Negrita (Ctrl+B)").click();
+        h.run();
+        assert_eq!(only_note(h.state()).body, "**uno**");
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run();
+
+        assert_eq!(only_note(h.state()).body, "uno");
+        assert!(
+            h.state().workspace.is_dirty(only_id(h.state())),
+            "deshacer no borra los cambios sin guardar"
+        );
+    }
+
+    #[test]
+    fn boton_de_lista_convierte_y_alterna() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno")]);
+        let mut h = harness(tmp.path());
+        open_and_focus(&mut h);
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get_by_label("Lista con viñetas").click();
+        h.run();
+        assert_eq!(only_note(h.state()).body, "- uno");
+
+        h.get_by_label("Lista de tareas").click();
+        h.run();
+        assert_eq!(only_note(h.state()).body, "- [ ] uno");
+    }
+
+    #[test]
+    fn barra_de_formato_tiene_nombres_accesibles() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), &[("nota-a", "uno\n")]);
+        let mut h = harness(tmp.path());
+        open_and_focus(&mut h);
+
+        for label in [
+            "Negrita (Ctrl+B)",
+            "Cursiva (Ctrl+I)",
+            "Tachado",
+            "Código en línea",
+            "Enlace",
+            "Imagen",
+            "Cita",
+            "Lista con viñetas",
+            "Lista numerada",
+            "Lista de tareas",
+            "Bloque de código",
+            "Tabla",
+            "Separador horizontal",
+        ] {
+            assert!(
+                h.query_by_label(label).is_some(),
+                "falta el botón «{label}»"
+            );
+        }
     }
 }
